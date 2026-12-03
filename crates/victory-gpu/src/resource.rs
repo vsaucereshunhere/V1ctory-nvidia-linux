@@ -2702,6 +2702,51 @@ pub(crate) fn first_shown(this: This) -> Option<u32> {
     host_tiled(this)?.tiled()?.first_shown()
 }
 
+/// `VICTORY_CLAMP_UNMAPPED=1` (off by default): a level of a title texture
+/// whose memory is not mapped yet reads as zeros, black where it is shown
+/// (the sand of a beach up close, its wet part). Shaders of a view that
+/// starts at the first level that is there and is not a tail level see
+/// less detail, not black. Level 0 and the levels before the first mapped
+/// one are the title's; the tail levels share one block and are left be.
+#[cfg(windows)]
+pub(crate) fn first_mapped_level(this: This) -> Option<u32> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("VICTORY_CLAMP_UNMAPPED").is_ok_and(|v| v == "1")) || this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    let layout = texture_layout(&r.desc)?.planes[0].layout.clone();
+    if layout.size == 0 || layout.mips.is_empty() {
+        return None;
+    }
+    let base = r.data() as u64;
+    let mips = &layout.mips;
+    let tail = (layout.first_tail_mip as usize).min(mips.len());
+    let there = |from: u64, to: u64| {
+        (0..u64::from(layout.slices)).all(|slice| {
+            let at = base + slice * layout.slice_size + from;
+            crate::texture::committed(at as *const u8, (to - from) as usize)
+        })
+    };
+    let end = |level: usize| if level == 0 { layout.slice_size } else { mips[level - 1].offset };
+    if tail == 0 || there(mips[0].offset, end(0)) {
+        return None;
+    }
+    for level in 1..tail {
+        let (from, to) = (mips[level].offset, end(level));
+        if to <= from {
+            continue;
+        }
+        if there(from, to) {
+            return Some(level as u32);
+        }
+    }
+    None
+}
+
 /// A host copy made without memory of its own (`crate::tiles`), as a
 /// submission-time step of a list holds it.
 #[cfg(windows)]

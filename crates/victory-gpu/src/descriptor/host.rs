@@ -4549,6 +4549,33 @@ fn make_twinned(
                         },
                     };
                     crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
+                } else if let Some(first) = crate::resource::first_mapped_level(resource) {
+                    // SAFETY: a live resource.
+                    let own = unsafe { texture.GetDesc() };
+                    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n < 20 || n.is_power_of_two() {
+                        tracing::info!(
+                            ?resource,
+                            first,
+                            times = n + 1,
+                            "a view starts at the first level whose memory is mapped: level 0 is not (VICTORY_CLAMP_UNMAPPED=1)"
+                        );
+                    }
+                    let whole = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: own.Format,
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                        Shader4ComponentMapping: 5768,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            Texture2D: D3D12_TEX2D_SRV {
+                                MostDetailedMip: 0,
+                                MipLevels: u32::MAX,
+                                PlaneSlice: 0,
+                                ResourceMinLODClamp: 0.0,
+                            },
+                        },
+                    };
+                    crate::tiles::show_from(desc.get_or_insert(whole), first, u32::from(own.MipLevels));
                 }
                 if copy.base > 0
                     && let Some(desc) = &mut desc
