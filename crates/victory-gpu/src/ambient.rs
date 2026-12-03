@@ -177,12 +177,26 @@ fn air() -> f32 {
     })
 }
 
-/// `VICTORY_AMBIENT_GREY=1`: diagnostic. The indirect light the title's
-/// diffuse is given is its brightness only, with no colour; if the purple
-/// foliage goes, its colour is where the purple comes from.
-fn grey() -> bool {
-    static SET: OnceLock<bool> = OnceLock::new();
-    *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_GREY").is_ok_and(|v| v == "1"))
+/// Probe colours taken as garbage (`VICTORY_AMBIENT_FILTER`; off by default
+/// here, 0): 1 magenta and neon green, 2 electric blue too. Probe memory the
+/// title's program never wrote can hold any colour, and shows as red, blue or
+/// purple foliage; with the filter such a colour is taken as nothing and the
+/// estimate stands. After coastingVI's `is_garbage_probe`
+/// (codeberg.org/erry/coasting 76667f7, GPL-3.0-or-later), as brought into
+/// victory-linux-nvidia by dfmbrollins (ref-port-7), where it is on at 2 and
+/// reported to make the foliage green again. (`VICTORY_AMBIENT_GREY`, which
+/// took the colour out of the estimate instead, left the purple: it is in
+/// what the title's program leaves, not in the estimate.)
+fn filter() -> f32 {
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_FILTER").unwrap_or_default();
+        let v = set.trim().parse().ok().filter(|v: &f32| v.is_finite() && *v >= 0.0).unwrap_or(0.0);
+        if v > 0.0 {
+            tracing::info!(filter = v, "probe colours taken as garbage (VICTORY_AMBIENT_FILTER)");
+        }
+        v
+    })
 }
 
 /// Strength and radius of the creases' shade.
@@ -210,7 +224,7 @@ const SOURCE: &str = r#"
 cbuffer Set : register(b0) {
     float level; float constant; float strength; float radius;
     float near; float tan_y; uint width; uint height;
-    float follow; float most; float air; float unused;
+    float follow; float most; float air; float filter;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -451,9 +465,22 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
-    // Diagnostic (`VICTORY_AMBIENT_GREY=1`): the light's brightness only.
-    if (unused > 0.5) found = dot(found, LUMA) * float3(1, 1, 1);
+    // With the filter: NaN, Inf or negative channels scrubbed one by one, the
+    // valid ones kept (VIctory-NVIDIA 3e803d88, by Wiktorxd-1).
     float3 was = unpack(light[p]);
+    if (filter > 0.5) {
+        found = (isnan(found) || isinf(found)) ? 0.0 : max(found, 0.0);
+        was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+    }
+    // Probe memory the program never wrote can hold any colour: magenta,
+    // neon green or electric blue blocks (coastingVI's filter, filter > 0;
+    // blue too with filter > 1.5). Taken as nothing; the estimate stands.
+    if (filter > 0.5) {
+        bool bad = (was.g < 0.5 * min(was.r, was.b) && max(was.r, was.b) > 0.02)
+            || (was.g > 1.8 * max(was.r, was.b) && was.g > 0.05)
+            || (filter > 1.5 && was.b > 2.5 * was.g && was.b > was.r && was.b > 0.02);
+        if (bad) was = 0.0;
+    }
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
@@ -707,7 +734,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
-    words[11] = if grey() { 1.0f32.to_bits() } else { 0 };
+    words[11] = filter().to_bits();
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
