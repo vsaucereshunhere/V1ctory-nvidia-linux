@@ -1395,6 +1395,50 @@ pub(crate) fn log(frames: f64) {
     log_memory();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
+    {
+        // Where the refresh time goes: by size of range (calls, bytes,
+        // thread time, over all distinct ranges), then the dearest ranges.
+        const NAMES: [&str; 5] = ["under 4 KiB", "4-64 KiB", "64 KiB-1 MiB", "1-16 MiB", "16 MiB and up"];
+        let mut buckets = [(0u64, 0u64, 0u64, 0u64); 5];
+        for &((_, len), (n, bytes, us, _)) in &ranges {
+            let b = match len {
+                0..0x1000 => 0,
+                0x1000..0x1_0000 => 1,
+                0x1_0000..0x10_0000 => 2,
+                0x10_0000..0x100_0000 => 3,
+                _ => 4,
+            };
+            buckets[b].0 += 1;
+            buckets[b].1 += n;
+            buckets[b].2 += bytes;
+            buckets[b].3 += us;
+        }
+        let total_us: u64 = buckets.iter().map(|b| b.3).sum();
+        tracing::info!(
+            "  refreshes by size of range, per frame: {} distinct ranges, {:.1} ms thread time in all",
+            ranges.len(),
+            total_us as f64 / 1e3 / frames
+        );
+        for (name, (distinct, calls, bytes, us)) in NAMES.iter().zip(buckets) {
+            tracing::info!(
+                "    {name}: {distinct} ranges, {:.0} calls, {:.1} MB, {:.2} ms, {:.1} us a call",
+                calls as f64 / frames,
+                bytes as f64 / 1e6 / frames,
+                us as f64 / 1e3 / frames,
+                us as f64 / calls.max(1) as f64
+            );
+        }
+        let mut dear: Vec<_> = ranges.iter().map(|&((src, len), (n, _, us, _))| (us, src, len, n)).collect();
+        dear.sort_unstable_by_key(|d| std::cmp::Reverse(d.0));
+        for (us, src, len, n) in dear.into_iter().take(8) {
+            tracing::info!(
+                "    dearest: {src:#x}+{len:#x}: {:.1}x/frame, {:.2} ms/frame, {:.1} us a call",
+                n as f64 / frames,
+                us as f64 / 1e3 / frames,
+                us as f64 / n.max(1) as f64
+            );
+        }
+    }
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));
     for ((src, len), (n, bytes, us, _)) in ranges.into_iter().take(10) {
         use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
