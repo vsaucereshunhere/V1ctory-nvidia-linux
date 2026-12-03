@@ -108,6 +108,10 @@ pub(crate) struct Shadow {
     /// Bytes declared written since the last [`wc_line`], with [`wc_no_back`]
     /// on and the copy qualifying.
     wc_bytes: AtomicU64,
+    /// With [`wc_no_back`] `On`: whether shader writes stay on the card
+    /// ([`SKIP_YES`]), found at the first declaration; stopped for good
+    /// ([`SKIP_NO`]) when another copy comes to overlap it ([`wc_new_copy`]).
+    skip: AtomicU8,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1965,6 +1969,9 @@ pub(crate) enum WcNoBack {
     /// Nothing changes; what would be left on the card is counted and
     /// said with the frame rate.
     Count,
+    /// Shader writes of the copies that qualify and have no other copy,
+    /// window or alias over them stay on the card.
+    On,
 }
 
 /// What shaders write into copies, in the card's memory, of write-combined
@@ -1992,6 +1999,7 @@ pub(crate) fn wc_no_back() -> WcNoBack {
 fn parse_wc_no_back(value: Option<&str>) -> WcNoBack {
     match value.map(str::trim) {
         Some("count") => WcNoBack::Count,
+        Some("1") => WcNoBack::On,
         _ => WcNoBack::Off,
     }
 }
@@ -2023,6 +2031,42 @@ fn wc_qualifies(carded: bool, window: bool, in_place: bool, len: u64, min: u64, 
 /// merged, all and of those that qualify.
 static WC_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
+/// Since the last frame-rate line, with [`wc_no_back`] `On`: bytes of shader
+/// writes left on the card instead of declared, and the copies that stopped
+/// doing so because another copy or window came to overlap them.
+static WC_SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`Shadow::skip`]: not asked yet.
+const SKIP_UNKNOWN: u8 = 0;
+/// [`Shadow::skip`]: its shader writes are declared as usual.
+const SKIP_NO: u8 = 1;
+/// [`Shadow::skip`]: its shader writes stay on the card.
+const SKIP_YES: u8 = 2;
+
+/// A new copy of `[start, start + len)` (any copy: title buffer, window,
+/// placed): the copies in the card's memory that were leaving their shader
+/// writes on the card and that it overlaps stop doing so ([`wc_no_back`]).
+fn wc_new_copy(start: u64, len: u64) {
+    if wc_no_back() != WcNoBack::On {
+        return;
+    }
+    let end = start.saturating_add(len);
+    for copy in carded_copies() {
+        if copy.skip.load(Ordering::Relaxed) != SKIP_YES || copy.start >= end || copy.start + copy.len <= start {
+            continue;
+        }
+        copy.skip.store(SKIP_NO, Ordering::Relaxed);
+        WC_SKIPPED[1].fetch_add(1, Ordering::Relaxed);
+        tracing::info!(
+            start = format_args!("{:#x}", copy.start),
+            mb = copy.len >> 20,
+            new_start = format_args!("{start:#x}"),
+            new_len = len,
+            "a copy in the card's memory stops leaving its shader writes on the card: another copy overlaps it (VICTORY_WC_NO_BACK=1)"
+        );
+    }
+}
+
 impl Shadow {
     /// Whether this copy qualifies for [`wc_no_back`]; found once.
     fn wc_qualifies(&self) -> bool {
@@ -2044,6 +2088,43 @@ impl Shadow {
                         start = format_args!("{:#x}", self.start),
                         mb = self.len >> 20,
                         "a copy in the card's memory of write-combined title memory (VICTORY_WC_NO_BACK=count: nothing changes)"
+                    );
+                }
+                yes
+            }
+        }
+    }
+
+    /// [`wc_no_back`] `On`: whether this copy's shader writes stay on the
+    /// card. Decided at the first write, when the copy qualifies and no other
+    /// copy, window or alias overlaps it; checked again once after deciding,
+    /// so that a copy made meanwhile is not missed ([`wc_new_copy`]).
+    fn wc_skips(&self) -> bool {
+        if wc_no_back() != WcNoBack::On {
+            return false;
+        }
+        match self.skip.load(Ordering::Relaxed) {
+            SKIP_YES => true,
+            SKIP_NO => false,
+            _ => {
+                let clean = |copy: &Shadow| {
+                    let (buffers, windows) = copy.wc_other_copies();
+                    let aliased = crate::inplace::shown_outside(copy.start as usize, (copy.start + copy.len) as usize, |at, n| {
+                        is_write_combined(at as u64, n as u64)
+                    });
+                    buffers + windows + aliased == 0
+                };
+                let yes = self.card.is_some() && self.wc_qualifies() && clean(self);
+                self.skip.store(if yes { SKIP_YES } else { SKIP_NO }, Ordering::Relaxed);
+                if yes && !clean(self) {
+                    self.skip.store(SKIP_NO, Ordering::Relaxed);
+                    return false;
+                }
+                if yes {
+                    tracing::info!(
+                        start = format_args!("{:#x}", self.start),
+                        mb = self.len >> 20,
+                        "a copy in the card's memory of write-combined title memory leaves its shader writes on the card (VICTORY_WC_NO_BACK=1)"
                     );
                 }
                 yes
@@ -2083,11 +2164,11 @@ impl Shadow {
     /// [`wc_line`]: other copies of this copy's bytes, which refresh from
     /// title memory: title buffers with copies inside or around it, and
     /// windows over it.
-    fn wc_other_copies(self: &Arc<Self>) -> (usize, usize) {
+    fn wc_other_copies(&self) -> (usize, usize) {
         let (start, end) = (self.start, self.start + self.len);
         let buffers = {
             let map = buffers_read();
-            let inside = map.range((start, 0)..(end, 0)).filter(|(_, e)| e.shadow.as_ref().is_some_and(|s| !Arc::ptr_eq(s, self))).count();
+            let inside = map.range((start, 0)..(end, 0)).filter(|(_, e)| e.shadow.as_ref().is_some_and(|s| !std::ptr::eq(Arc::as_ptr(s), self))).count();
             let around = map
                 .range(..(start, 0))
                 .rev()
@@ -2157,6 +2238,15 @@ pub(crate) fn wc_line(frames: f64) {
         region_bytes >> 20,
         mb(clean_per_frame),
     );
+    if wc_no_back() == WcNoBack::On {
+        let skipped = WC_SKIPPED[0].swap(0, Ordering::Relaxed) as f64 / frames;
+        let stops = WC_SKIPPED[1].swap(0, Ordering::Relaxed);
+        tracing::info!(
+            "write-combined copies leave their shader writes on the card (VICTORY_WC_NO_BACK=1), per frame: {:.1} MB not declared \
+             or compared or copied back; {stops} copies stopped doing so since the last line (another copy came to overlap them)",
+            mb(skipped),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2229,7 +2319,8 @@ mod write_combined_tests {
         assert_eq!(parse_wc_no_back(None), WcNoBack::Off);
         assert_eq!(parse_wc_no_back(Some("count")), WcNoBack::Count);
         assert_eq!(parse_wc_no_back(Some(" count ")), WcNoBack::Count);
-        assert_eq!(parse_wc_no_back(Some("1")), WcNoBack::Off);
+        assert_eq!(parse_wc_no_back(Some("1")), WcNoBack::On);
+        assert_eq!(parse_wc_no_back(Some("on")), WcNoBack::Off);
         assert_eq!(parse_wc_min(None), 1 << 20);
         assert_eq!(parse_wc_min(Some("64")), 64 << 10);
         assert_eq!(parse_wc_min(Some("x")), 1 << 20);
@@ -3409,7 +3500,7 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
-        Shadow {
+        let shadow = Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
@@ -3441,7 +3532,10 @@ impl Shadow {
             place: None,
             wc: AtomicU8::new(0),
             wc_bytes: AtomicU64::new(0),
-        }
+            skip: AtomicU8::new(SKIP_UNKNOWN),
+        };
+        wc_new_copy(start, len);
+        shadow
     }
 
     /// `[address, address + len)` cut to the buffer, as offsets in the copy.
@@ -3471,6 +3565,10 @@ impl Shadow {
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
+        if self.wc_skips() {
+            WC_SKIPPED[0].fetch_add(len, Ordering::Relaxed);
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
