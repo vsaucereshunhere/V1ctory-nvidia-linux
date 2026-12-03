@@ -18,8 +18,15 @@ start=$(date +%T)
 shot() { timeout 20 spectacle -b -n -f -o "$L/shots/$name-$1.png" >/dev/null 2>&1 && { [[ -z "${SHOT_CROP:-}" ]] || magick "$L/shots/$name-$1.png" -crop "$SHOT_CROP" +repage -resize 1600x "$L/shots/$name-$1-game.png" 2>/dev/null; }; }
 # Varied moments (first 15-70 s in, second 35-75 s after it) so runs catch different scenes.
 # SHOT_A / SHOT_B: fixed shot times (seconds in, seconds after the first) to catch the same moment every run.
+# SHOT_EVERY=<s>: more screenshots, one every so many seconds from the start of the measurement
+# (logs/shots/<name>-<n>.png from 3 on), for runs where things come and go.
+shots_pid=""
+if [[ -n "${SHOT_EVERY:-}" ]]; then
+  ( n=3; while sleep "$SHOT_EVERY"; do shot "$n"; n=$((n + 1)); done ) & shots_pid=$!
+fi
 a=${SHOT_A:-$((15 + RANDOM % 56))}; b=${SHOT_B:-$((35 + RANDOM % 41))}; echo "shots at +${a}s and +$((a + b))s" > "$L/shots/$name.when"
 sleep $a; shot 1; sleep $b; shot 2; sleep $((${RUN_SECONDS:-150} - a - b)); stop=$(date +%T)
+[[ -n "$shots_pid" ]] && kill "$shots_pid" 2>/dev/null
 # Ask the title to exit through Wine before hard-killing anything. The 4K run
 # ended with wineserver -k while the card was at 7855/8188 MB and the compositor
 # had already stopped logging; that is a much harder shutdown than it looks.
