@@ -1529,16 +1529,34 @@ pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64],
     if known {
         crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
     }
+    #[cfg(feature = "diagnostics")]
+    let began = std::time::Instant::now();
     let j = journal();
+    #[cfg(feature = "diagnostics")]
+    {
+        KNOWN[0].fetch_add(began.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        KNOWN[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     if !known && !j.ahead.holds(first, last) {
         return false;
     }
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged))
+    #[cfg(feature = "diagnostics")]
+    let each = std::time::Instant::now();
+    let same = (ranged != 0 || taken.iter().all(|&at| at != 0))
+        && j.notes.each(first, last, |page, write| write <= taken[page - first].max(ranged));
+    #[cfg(feature = "diagnostics")]
+    KNOWN[1].fetch_add(each.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    same
 }
+
+/// Diagnostics (H7a): in [`nothing_new`], nanoseconds waiting for the
+/// journal's lock, nanoseconds walking its notes, and journal reads, since
+/// the last frame-rate line.
+#[cfg(feature = "diagnostics")]
+pub(crate) static KNOWN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 impl Tracked {
     /// Takes changed pages of `[from, to)`, cut to the tracked range. A
@@ -2189,6 +2207,13 @@ fn known_holes() -> bool {
 /// to be only by mapping a view (or an allocation) in its place, which an
 /// ordinary commit cannot do.
 fn placeholder(block: usize) -> bool {
+    // A reservation the runtime made as a placeholder for the title: known
+    // without asking (Wine answers the question below with no kind of region
+    // at all, so no hole was ever known there, and every asking of a range
+    // with holes went the long way, under the guards' lock).
+    if known_placeholder(block * BLOCK) {
+        return true;
+    }
     /// `MEMORY_REGION_INFORMATION` (ntddk).
     #[repr(C)]
     #[derive(Default)]
@@ -2228,6 +2253,31 @@ fn placeholder(block: usize) -> bool {
         )
     };
     status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+}
+
+/// Placeholder reservations the runtime made for the title (start, end).
+static PLACEHOLDERS: std::sync::RwLock<std::collections::BTreeMap<usize, usize>> = std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Whether the runtime's placeholders are trusted for holes
+/// (`VICTORY_RUNTIME_PLACEHOLDERS`, on; `0`: only the question to Windows,
+/// as before).
+fn runtime_placeholders() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RUNTIME_PLACEHOLDERS").is_none_or(|v| v != "0"))
+}
+
+fn known_placeholder(at: usize) -> bool {
+    runtime_placeholders()
+        && PLACEHOLDERS.read().unwrap_or_else(|e| e.into_inner()).range(..=at).next_back().is_some_and(|(_, &end)| at < end)
+}
+
+/// The runtime reserved `[at, at + len)` for the title as a placeholder: its
+/// pages come to be only by mapping views in its place, so a block of it
+/// with nothing there is a hole until the runtime says otherwise.
+pub fn title_memory_placeholder(at: usize, len: usize) {
+    if len != 0 {
+        PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner()).insert(at, at.saturating_add(len));
+    }
 }
 
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
@@ -2749,6 +2799,15 @@ pub(crate) fn landing(at: usize, len: usize) {
 /// Returns the note's number, and for each 64 KiB block noted the number of
 /// the block's last write before (0: none is known).
 pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, Vec<(usize, u64)>) {
+    landed_beside_record(pages, spans, None)
+}
+
+/// The optional observer receives the previous stamp of each journal entry
+/// at the exact note operation, including sibling aliases. Duplicate blocks
+/// may occur; the observer must compare the first note for each block.
+pub(crate) fn landed_beside_record(
+    pages: &[usize], spans: &[(usize, usize)], mut alias_before: Option<&mut Vec<(usize, u64)>>,
+) -> (u64, Vec<(usize, u64)>) {
     let mut before = Vec::with_capacity(spans.len());
     let noted;
     // The same pages at other addresses: copies of the memory there have not
@@ -2783,10 +2842,13 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             let now = next_asking();
             noted = now;
             for (block, parts) in blocks {
-                before.push((block, held.note(block, parts, now)));
+                let previous = held.note(block, parts, now);
+                before.push((block, previous));
+                if let Some(out) = alias_before.as_mut() { out.push((block, previous)); }
             }
             for other in others() {
-                held.note(other, WHOLE, now);
+                let previous = held.note(other, WHOLE, now);
+                if let Some(out) = alias_before.as_mut() { out.push((other, previous)); }
             }
             port7_count(P7_SHARED_NOTES, 1);
         } else {
@@ -2794,10 +2856,13 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
             let now = next_asking();
             noted = now;
             for (block, parts) in blocks {
-                before.push((block, j.notes.note(block, parts, now)));
+                let previous = j.notes.note(block, parts, now);
+                before.push((block, previous));
+                if let Some(out) = alias_before.as_mut() { out.push((block, previous)); }
             }
             for other in others() {
-                j.notes.note(other, WHOLE, now);
+                let previous = j.notes.note(other, WHOLE, now);
+                if let Some(out) = alias_before.as_mut() { out.push((other, previous)); }
             }
         }
     }
@@ -2815,6 +2880,46 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
 /// the journal ([`PUBLISHED`]).
 pub(crate) fn block_published(block: usize) -> bool {
     published(block * BLOCK, (block + 1) * BLOCK)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn ordered_alias_stamp(at: usize) -> Option<u64> {
+    alias_stamp(at).ok()
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) enum AliasStampError {
+    /// Light tracking is off: nothing is published, so no stamp is known.
+    LightOff,
+    /// The title is putting bytes in beside a guard here now: a write through
+    /// a private view is in flight or freshly landed. Never safe to suppress.
+    Beside,
+    /// No journal note for this block yet (nothing has been written or asked
+    /// about since the block was newly guarded).
+    Missing,
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn alias_stamp(at: usize) -> Result<u64, AliasStampError> {
+    let block = at / BLOCK;
+    // The journal stamp is the block's write history itself. The `PUBLISHED`
+    // clean-marker is *not* consulted here: this is always called from a
+    // landing after `writing`/`open` has already cleared it for our own
+    // write, so it never signals a title CPU write — it only mirrors us. The
+    // real CPU-private-view signal is `BESIDE`; the value and ordering checks
+    // are the journal-stamp comparison the caller makes against the landing.
+    if !light() {
+        return Err(AliasStampError::LightOff);
+    }
+    if BESIDE.any(block, block + 1) {
+        return Err(AliasStampError::Beside);
+    }
+    let stamp = journal().notes.range(block, block + 1).first().map(|p| p.1);
+    // A title write may have begun (put beside) since the bit was read.
+    if BESIDE.any(block, block + 1) {
+        return Err(AliasStampError::Beside);
+    }
+    stamp.filter(|&stamp| stamp != 0).ok_or(AliasStampError::Missing)
 }
 
 /// Whether shaders' writes went into a page of `[at, at + len)` in the last
@@ -2841,6 +2946,20 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
         .all(|b| !g.clean.contains(b) && !g.absent.contains(b) && !g.protected.contains(b))
 }
 
+/// `VICTORY_GUARD_READ_SHARED=1` (off by default): share the lock for
+/// read-only lookups in `guard`, without changing how writes are tracked.
+fn shared_guard_reads() -> bool {
+    #[cfg(feature = "diagnostics")]
+    {
+        static BIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        if let Some(bit) = *BIT.get_or_init(|| crate::ab::bit("VICTORY_GUARD_READ_SHARED")) {
+            return crate::ab::on(bit);
+        }
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GUARD_READ_SHARED"))
+}
+
 /// For view memory: the pages of `[start, end)`'s blocks written since
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
@@ -2853,12 +2972,14 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // of the 68 ms a frame of "guards" (run 58).
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    // Only these metadata lookups can share the lock in the ordinary path.
+    // Faults and protection changes still take it exclusively, as before.
+    let shared_reads = shared_guard_reads();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
     let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
         && (PROTECTED.any(first, first + 1) || {
-            // (Renderer port #6: shared, a look only.)
             let of = |g: &Guards| g.protected.contains(first) || g.absent.contains(first);
-            if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) }
+            if port_guard() || shared_reads { of(&guards_timed_shared()) } else { of(&guards_timed()) }
         });
     if !known && !is_view(start, end) {
         return None;
@@ -2875,9 +2996,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             }
             Some(g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect())
         };
-        // (Renderer port #6: shared, a look only. A block a fault opens
-        // meanwhile was clean, read-only and unwritten when looked at.)
-        let unsure = if port_guard() { of(&guards_timed_shared()) } else { of(&guards_timed()) };
+        // A block a fault opens after the look was clean, read-only and unwritten at the look.
+        let unsure = if port_guard() || shared_reads { of(&guards_timed_shared()) } else { of(&guards_timed()) };
         match unsure {
             Some(unsure) => unsure,
             None => {
@@ -3211,6 +3331,40 @@ fn protect_alias(g: &Guards, block: usize, claims: Option<&mut Claims>) -> bool 
     }
     PROTECTED.clear(block);
     false
+}
+
+/// Opt-in single-page diagnostic. Use the regular guard registry so the
+/// first fault opens the aliases and updates the normal write journal.
+/// The caller holds a stable title mapping and has verified the aliases.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn writer_protect(aliases: &[usize]) -> (usize, Vec<usize>) {
+    let g = guards();
+    let mut guarded = 0;
+    let mut newly = Vec::new();
+    for &at in aliases {
+        let block = at / BLOCK;
+        let before = g.protected.contains(block);
+        if protect_alias(&g, block, None) {
+            guarded += 1;
+            if !before {
+                newly.push(at);
+            }
+        }
+    }
+    (guarded, newly)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn writer_release(aliases: &[usize]) {
+    if aliases.is_empty() {
+        return;
+    }
+    let g = guards();
+    for &at in aliases {
+        if g.protected.contains(at / BLOCK) {
+            open(&g, at, at + 1);
+        }
+    }
 }
 
 /// [`protect`] for one range, without the other views of its pages.
@@ -3903,6 +4057,15 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     holes_changed(at, len);
+    {
+        // Released: no longer a placeholder of the runtime's.
+        let mut p = PLACEHOLDERS.write().unwrap_or_else(|e| e.into_inner());
+        let end = if len == 0 { at + 1 } else { at.saturating_add(len) };
+        let gone: Vec<usize> = p.range(..end).filter(|&(_, &e)| e > at).map(|(&s, _)| s).collect();
+        for start in gone {
+            p.remove(&start);
+        }
+    }
     crate::shadow::write_combined_freed(at, len);
     if len != 0 {
         forget_views(at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -4051,6 +4214,10 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        #[cfg(feature = "diagnostics")]
+        if ours.is_none() {
+            crate::geometry_probe::writer::fault(at, r.ExceptionAddress as usize);
+        }
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.

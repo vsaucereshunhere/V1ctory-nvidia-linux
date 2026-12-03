@@ -37,6 +37,8 @@ pub mod dxgi;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
+mod geometry_probe;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod book;
 #[cfg(windows)]
 mod host;
@@ -132,9 +134,13 @@ pub fn frames_begun() -> u64 {
 pub use shadow::{title_memory_not_write_combined, title_memory_write_combined};
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use geometry_probe::writer::{xmem_section as geometry_xmem_section, xmem_view as geometry_xmem_view};
+#[cfg(all(windows, feature = "diagnostics"))]
+pub use geometry_probe::backing::{Clip as GeometryBackingClip, active as geometry_backing_active, section as geometry_backing_section, virtual_ranges as geometry_backing_virtual};
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_placeholder, title_memory_reading, title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };

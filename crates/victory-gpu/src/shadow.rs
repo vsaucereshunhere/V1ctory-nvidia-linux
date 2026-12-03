@@ -837,7 +837,7 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
-            shadow.copy(a, b);
+            shadow.copy(a, b, "title-copy");
         }
     }
 }
@@ -1675,6 +1675,9 @@ fn wide(jobs: Vec<Job>) {
             None => break,
         }
     }
+    // Only the tail after the caller has run out of queued work, not the
+    // jobs it helped execute above or the waits summed across workers.
+    let _join = crate::timeline::span("wide work: wait for remaining jobs");
     spin(|| left.0.try_lock().is_ok_and(|n| *n == 0));
     let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
     while *n > 0 {
@@ -4121,7 +4124,13 @@ impl Shadow {
                     // copy's offsets, and these are in a declared range; the
                     // locks held above keep out what else writes them, and
                     // no two pages are the same.
-                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
+                    #[cfg(feature = "diagnostics")]
+                    let stamp = if crate::geometry_probe::order::on() {
+                        written.binary_search_by_key(&stale[i], |&(page, _)| page).ok().map_or(0, |n| written[n].1)
+                    } else { 0 };
+                    let runs = unsafe {
+                        self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left, #[cfg(feature = "diagnostics")] stamp)
+                    };
                     match runs {
                         Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
                         Err(()) => over.store(true, Ordering::Relaxed),
@@ -4144,7 +4153,7 @@ impl Shadow {
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
                 MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
                 MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
+                self.card_changed_runs("merge-under-writes", runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
                 // only whole pages, and the page is looked at again.
@@ -4184,6 +4193,7 @@ impl Shadow {
         n: usize,
         held: *mut u8,
         left: &std::sync::atomic::AtomicI64,
+        #[cfg(feature = "diagnostics")] stamp: u64,
     ) -> Result<Option<Vec<(usize, usize)>>, ()> {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -4202,10 +4212,60 @@ impl Shadow {
                 // Whole words go up as pairs, all of them in one
                 // dispatch: only what is a copy of its own counts.
                 let runs = if crate::host::words_under() { word_runs(lo, title, held) } else { changed_runs(title, held) };
+                #[cfg(feature = "diagnostics")]
+                let (runs, treatment_bytes) = if !runs.is_empty() && crate::host::words_under()
+                    && crate::geometry_probe::suppress::active()
+                {
+                    let skip = crate::geometry_probe::suppress::skip(self.id, lo, title, &runs, stamp);
+                    if skip.is_empty() {
+                        (runs, 0)
+                    } else {
+                        let before: usize = runs.iter().map(|r| r.1).sum();
+                        let filtered: Vec<_> = runs.into_iter()
+                            .flat_map(|(a, n)| outside(a, a + n, skip.clone()).into_iter().map(|(lo, hi)| (lo, hi - lo)))
+                            .collect();
+                        let suppressed = before - filtered.iter().map(|r| r.1).sum::<usize>();
+                        (filtered, suppressed)
+                    }
+                } else { (runs, 0) };
+                #[cfg(feature = "diagnostics")]
+                let runs = if !runs.is_empty() && crate::geometry_probe::order::on() && crate::host::words_under() {
+                    let skip = crate::geometry_probe::order::skip(self.id, lo, title, stamp);
+                    if skip.is_empty() { runs } else {
+                        let before: usize = runs.iter().map(|r| r.1).sum();
+                        let filtered: Vec<_> = runs.into_iter()
+                            .flat_map(|(a, n)| outside(a, a + n, skip.clone()).into_iter().map(|(lo, hi)| (lo, hi - lo)))
+                            .collect();
+                        let suppressed = before - filtered.iter().map(|r| r.1).sum::<usize>();
+                        if suppressed != 0 {
+                            tracing::info!(copy = self.id, preparing = PREPARED.load(Ordering::Relaxed),
+                                title_va = format_args!("{lo:#x}"), suppressed, "ordered alias relay suppressed upload bytes");
+                        }
+                        filtered
+                    }
+                } else { runs };
                 let own = |&&(r, m): &&(usize, usize)| !crate::host::words_under() || !crate::host::goes_as_words(at + r, m);
                 let copies = runs.iter().filter(own).count() as i64;
                 if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
                     return Err(());
+                }
+                #[cfg(feature = "diagnostics")]
+                if treatment_bytes != 0 {
+                    crate::geometry_probe::suppress::count(treatment_bytes);
+                }
+                #[cfg(feature = "diagnostics")]
+                if !runs.is_empty() {
+                    crate::geometry_probe::writer::compare(self.id, PREPARED.load(Ordering::Relaxed), lo, title, held);
+                    if crate::geometry_probe::backing::active() || crate::geometry_probe::live::active() {
+                        crate::geometry_probe::backing::dirty(self.id, PREPARED.load(Ordering::Relaxed), lo, title, held, &runs);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                if !runs.is_empty() && crate::geometry_probe::values::enabled() {
+                    crate::geometry_probe::values::queued(
+                        "merge-under-writes", PREPARED.load(Ordering::Relaxed), self.id, lo, title, held,
+                        runs.iter().map(|&(a, n)| (a, a + n)),
+                    );
                 }
                 let was = (!runs.is_empty() && crate::host::upcheck::on()).then(|| held.to_vec());
                 for &(r, m) in &runs {
@@ -4310,11 +4370,19 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
+            #[cfg(feature = "diagnostics")]
+            let asking = std::time::Instant::now();
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
+                #[cfg(feature = "diagnostics")]
+                let asked_ns = asking.elapsed().as_nanos() as u64;
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                let copying = std::time::Instant::now();
                 let copied = self.copy_stale(from, to, now, &written);
+                #[cfg(feature = "diagnostics")]
+                refresh_bucket(from, to, &written, copied, asked_ns, copying.elapsed().as_nanos() as u64);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4330,7 +4398,7 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        self.copy(from, to, "refresh-unwatched");
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -4519,6 +4587,12 @@ impl Shadow {
         }
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
+        #[cfg(feature = "diagnostics")]
+        let page_check = crate::geometry_probe::writes::page_check_armed()
+            .then(|| self.geometry_origin_watch())
+            .flatten();
+        #[cfg(feature = "diagnostics")]
+        let exact_landed = crate::geometry_probe::writes::exact_landed_watch().filter(|w| w.has_copy(self.id));
         // Runs of pages noted, and not noted (any more).
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
         {
@@ -4542,7 +4616,7 @@ impl Shadow {
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
-                    self.copy(from, to);
+                    self.copy(from, to, "refresh-plain");
                     continue;
                 }
                 title.resize(to - from, 0);
@@ -4559,10 +4633,40 @@ impl Shadow {
                     if title == held {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
                     } else {
+                        #[cfg(feature = "diagnostics")]
+                        if crate::geometry_probe::values::enabled() {
+                            crate::geometry_probe::values::queued(
+                                "refresh-after-landing", PREPARED.load(Ordering::Relaxed), self.id, at, title, held,
+                                std::iter::once((0, title.len())),
+                            );
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        if page_check.as_ref().is_some_and(|w| w.matches(Some(self.id), at as u64, (next - at) as u64)) {
+                            crate::geometry_probe::writes::page_delta(
+                                PREPARED.load(Ordering::Relaxed), self.id, at as u64, title, held,
+                            );
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        let exact = exact_landed
+                            .as_ref()
+                            .filter(|w| w.matches(Some(self.id), at as u64, (next - at) as u64))
+                            .map(|_| word_runs(at, title, held));
                         ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        // The CPU mirror remains identical to the full
+                        // copy. Only the GPU's dirty ranges are narrowed.
                         held.copy_from_slice(title);
                         self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(exact) = exact {
+                            let offset = at - start;
+                            self.card_changed_runs(
+                                "refresh-after-landing-exact",
+                                exact.into_iter().map(|(a, n)| (offset + a, offset + a + n)),
+                            );
+                            at = next;
+                            continue;
+                        }
+                        self.card_changed("refresh-after-landing", at - start, next - start);
                     }
                     at = next;
                 }
@@ -4582,7 +4686,7 @@ impl Shadow {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
-            return self.copy(from, to);
+            return self.copy(from, to, "refresh-plain");
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
@@ -4601,11 +4705,13 @@ impl Shadow {
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
                 let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                #[cfg(feature = "diagnostics")]
+                card_compare(n, &runs);
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
                 }
-                self.card_changed_runs(runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
+                self.card_changed_runs("refresh-changed", runs.iter().map(|&(a, len)| (at - start + a, at - start + a + len)));
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at - start, &was, held);
                 }
@@ -4622,7 +4728,7 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
-    fn copy(&self, from: usize, to: usize) -> usize {
+    fn copy(&self, from: usize, to: usize, origin: &str) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
@@ -4639,7 +4745,7 @@ impl Shadow {
         }
         // After the bytes are in: a snapshot taken meanwhile is not current.
         self.changed(from - start, to - start);
-        self.card_changed(from - start, to - start);
+        self.card_changed(origin, from - start, to - start);
         to - from
     }
 
@@ -4657,17 +4763,17 @@ impl Shadow {
 
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
-        self.card_changed(from, to);
+        self.card_changed("forced-resend", from, to);
     }
 
     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
     /// card's side before the next submission.
-    fn card_changed(&self, from: usize, to: usize) {
-        self.card_changed_runs(std::iter::once((from, to)));
+    fn card_changed(&self, origin: &str, from: usize, to: usize) {
+        self.card_changed_runs(origin, std::iter::once((from, to)));
     }
 
     /// [`Shadow::card_changed`] of each of `runs`.
-    fn card_changed_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
+    fn card_changed_runs(&self, _origin: &str, runs: impl Iterator<Item = (usize, usize)>) {
         let Some(card) = &self.card else {
             return;
         };
@@ -4675,8 +4781,16 @@ impl Shadow {
         if runs.peek().is_none() {
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        let watch = self.geometry_origin_watch();
+        #[cfg(feature = "diagnostics")]
+        let mut trace = Vec::new();
         let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
         for (from, to) in runs {
+            #[cfg(feature = "diagnostics")]
+            if watch.is_some() {
+                trace.push((from, to));
+            }
             match dirty.last_mut() {
                 Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
                 _ => dirty.push((from, to)),
@@ -4689,6 +4803,20 @@ impl Shadow {
         {
             TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some(watch) = watch {
+            drop(dirty);
+            watch.dirty_origin(PREPARED.load(Ordering::Relaxed), _origin, self.id, self.start, &trace);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn geometry_origin_watch(&self) -> Option<crate::geometry_probe::writes::Watch> {
+        use crate::geometry_probe::writes::{Watch, origins_armed};
+        if !origins_armed() {
+            return None;
+        }
+        Watch::current().filter(|watch| watch.has_copy(self.id))
     }
 
     /// Whether shaders were ever declared to write it.
@@ -4904,7 +5032,7 @@ impl Shadow {
             old.copy_from_slice(gpu);
         }
         // The card's side and its "before" take the result.
-        self.card_changed(at, at + n);
+        self.card_changed("blocking-merge", at, at + n);
         written
     }
 
@@ -5053,19 +5181,58 @@ impl Shadow {
             skip
         };
         let mut put = 0;
+        #[cfg(feature = "diagnostics")]
+        let geometry = self.geometry_origin_watch();
+        #[cfg(feature = "diagnostics")]
+        let value_ranges = crate::geometry_probe::values::ranges(self.id);
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
             let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
             let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
+            let address = self.start as usize + lo;
+            #[cfg(feature = "diagnostics")]
+            if crate::geometry_probe::writer::active() {
+                // SAFETY: the relay owns this completed readback until
+                // the merge finishes.
+                let fetched = unsafe { std::slice::from_raw_parts(now as *const u8, hi - lo) };
+                crate::geometry_probe::writer::relay(address, fetched, fetched_after);
+            }
+            #[cfg(feature = "diagnostics")]
+            let snapshots = if crate::geometry_probe::values::intersect(&value_ranges, address, address + hi - lo).next().is_some() {
+                // SAFETY: same disjoint live spans as the merge below. Do
+                // not keep slices across the merge's writes.
+                unsafe {
+                    crate::geometry_probe::values::Landing::before(
+                        &value_ranges, address, std::slice::from_raw_parts(self.data.add(lo), hi - lo),
+                        std::slice::from_raw_parts(now as *const u8, hi - lo),
+                    )
+                }
+            } else {
+                Vec::new()
+            };
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
             // title's bytes are kept out by the lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
-            let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+            let merged = unsafe { crate::land::piece(address, now as *const u8, self.data.add(lo), &parts, true, notes, self, fetched_after) };
+            #[cfg(feature = "diagnostics")]
+            for snapshot in snapshots {
+                // SAFETY: the merge finished, and the range is still held.
+                let held = unsafe { std::slice::from_raw_parts(self.data.add(lo), hi - lo) };
+                snapshot.after(self.id, PREPARED.load(Ordering::Relaxed), fetched_after, address, held, &parts);
+            }
+            #[cfg(feature = "diagnostics")]
+            if geometry.as_ref().is_some_and(|watch| watch.matches(Some(self.id), self.start + lo as u64, (hi - lo) as u64)) {
+                let examined: usize = parts.iter().map(|&(a, b)| b - a).sum();
+                tracing::info!(
+                    preparing = PREPARED.load(Ordering::Relaxed), fetched_after, copy = self.id,
+                    from = format_args!("{:#x}", self.start + lo as u64), bytes = hi - lo, examined, merged,
+                    "geometry bank relay landing"
+                );
+            }
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
@@ -5099,7 +5266,7 @@ impl Shadow {
         // keeps out what else writes them. Title memory that is not there
         // is looked at again when the next flight that declared the range
         // lands.
-        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self) }
+        unsafe { crate::land::piece(self.start as usize + at, self.data.add(at), held.add(at), &[(0, n)], false, notes, self, 0) }
     }
 
     /// What shaders wrote in 64 KiB block `block` (of title memory) of this
@@ -6201,4 +6368,69 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+/// Diagnostics (H8a): what watched refreshes did, by range size (the buckets
+/// of `copystat`): rows are range bytes, bytes of the pages the write watch
+/// reported written, bytes copied, nanoseconds asking the watch, nanoseconds
+/// copying; columns are the buckets. Since the last frame-rate line.
+#[cfg(feature = "diagnostics")]
+static REFRESH: [[std::sync::atomic::AtomicU64; 5]; 5] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 5] }; 5];
+
+/// Diagnostics (H8a): the card's copies compared (`take`): bytes compared,
+/// and bytes that differed (the runs the copy moved).
+#[cfg(feature = "diagnostics")]
+static CARD_CMP: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+#[cfg(feature = "diagnostics")]
+fn size_bucket(len: usize) -> usize {
+    match len {
+        0..0x1000 => 0,
+        0x1000..0x1_0000 => 1,
+        0x1_0000..0x10_0000 => 2,
+        0x10_0000..0x100_0000 => 3,
+        _ => 4,
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+fn refresh_bucket(from: usize, to: usize, written: &[(usize, u64)], copied: usize, asked_ns: u64, copy_ns: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let b = size_bucket(to - from);
+    let written_bytes: usize = written
+        .iter()
+        .filter(|&&(p, _)| p * PAGE >= from && (p + 1) * PAGE <= to)
+        .count()
+        * PAGE;
+    REFRESH[0][b].fetch_add((to - from) as u64, Relaxed);
+    REFRESH[1][b].fetch_add(written_bytes as u64, Relaxed);
+    REFRESH[2][b].fetch_add(copied as u64, Relaxed);
+    REFRESH[3][b].fetch_add(asked_ns, Relaxed);
+    REFRESH[4][b].fetch_add(copy_ns, Relaxed);
+}
+
+#[cfg(feature = "diagnostics")]
+fn card_compare(n: usize, runs: &[(usize, usize)]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    CARD_CMP[0].fetch_add(n as u64, Relaxed);
+    CARD_CMP[1].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Relaxed);
+}
+
+/// The H8a line for the frame-rate report: per size bucket, MB and ms a
+/// frame, and the card's compare (`frames` is the number of frames).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn refresh_line(frames: f64) -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    const NAMES: [&str; 5] = ["<4K", "4-64K", "64K-1M", "1-16M", "16M+"];
+    let mut out = String::new();
+    for (b, name) in NAMES.iter().enumerate() {
+        let mb = |row: usize| REFRESH[row][b].swap(0, Relaxed) as f64 / 1e6 / frames;
+        let ms = |row: usize| REFRESH[row][b].swap(0, Relaxed) as f64 / 1e6 / frames;
+        let (range, written, copied, ask, copy) = (mb(0), mb(1), mb(2), ms(3), ms(4));
+        out.push_str(&format!(" | {name}: range {range:.1} MB, written {written:.1} MB, copied {copied:.1} MB, ask {ask:.2} ms, copy {copy:.2} ms"));
+    }
+    let cmp = CARD_CMP[0].swap(0, Relaxed) as f64 / 1e6 / frames;
+    let changed = CARD_CMP[1].swap(0, Relaxed) as f64 / 1e6 / frames;
+    out.push_str(&format!(" | card copies compared {cmp:.1} MB, changed {changed:.2} MB"));
+    out
 }

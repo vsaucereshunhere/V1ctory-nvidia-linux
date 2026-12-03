@@ -61,7 +61,7 @@ fn pressed() -> bool {
 
 /// Seven rows of five dots, the leftmost the highest bit.
 #[rustfmt::skip]
-const fn glyph(c: u8) -> [u8; 7] {
+pub(super) const fn glyph(c: u8) -> [u8; 7] {
     match c {
         b'0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
         b'1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
@@ -133,7 +133,7 @@ fn lit(lines: &[String], x: u32, y: u32) -> bool {
 }
 
 /// The bytes of a black and a white pixel of a swap chain's format.
-fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
+pub(super) fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
     Some(match format {
         DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM => [&[0, 0, 0, 0xFF], &[0xFF; 4]],
         DXGI_FORMAT_R10G10B10A2_UNORM => [&[0, 0, 0, 0xC0], &[0xFF; 4]],

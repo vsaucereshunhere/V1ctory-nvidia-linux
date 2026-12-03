@@ -1205,6 +1205,10 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Shared with a placed view of it (`VICTORY_ALIAS_SHARE`, [`shared_made`]):
+    /// the view's copy is this one, so the alias copy is not made and the
+    /// copy is never given back or moved on its own.
+    pub(crate) shared: std::sync::atomic::AtomicBool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1556,6 +1560,186 @@ pub(crate) fn host_waits(this: This) -> bool {
 
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
+/// G1 alias share (H8b): Darner's `DARNER_ALIAS_SHARE` (`crates/darner-gpu/src/resource.rs`,
+/// the castable create and `shared_source`; GPL-3.0-or-later, same licence as ours).
+/// A placed R9G9B9E5 view of a texture the host writes (R32_UINT, see
+/// [`alias_of`]) takes that texture's own host copy, instead of a copy of its
+/// texels each frame. `VICTORY_ALIAS_SHARE=1` (default off). `VICTORY_ALIAS_CAST=0`:
+/// share without the castable create (the test create of H7b showed vkd3d
+/// accepts the pair without it).
+pub(crate) const CASTABLE_32: [u32; 4] = [42, 43, 41, 67];
+
+/// Diagnostics counters of the share: castable creates, castable creates
+/// refused, shares made, shares refused, alias copies skipped, castable views
+/// accepted by `fits`.
+pub(crate) static SHARE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(windows)]
+fn alias_share_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_SHARE").is_ok_and(|v| v.trim() == "1"))
+}
+
+#[cfg(windows)]
+fn alias_cast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_ALIAS_CAST").ok().is_none_or(|v| v.trim() != "0"))
+}
+
+/// A 32-bit texture the host writes through unordered access: castable to
+/// the formats of [`CASTABLE_32`] when it is made.
+pub(crate) fn castable_kind(format: u32, flags: u32, samples: u32) -> bool {
+    const UNORDERED: u32 = 4;
+    flags & UNORDERED != 0 && samples <= 1 && CASTABLE_32.contains(&format)
+}
+
+/// Marks a castable texture (its own private data, read by [`is_castable`]).
+#[cfg(windows)]
+const CASTABLE_KEY: windows::core::GUID = windows::core::GUID::from_u128(0x6b1f_7c2a_9d4e_4f3b_8a52_c0e1_d7f4_a9b3);
+
+#[cfg(windows)]
+fn mark_castable(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) {
+    let mark = 1u8;
+    // SAFETY: a live resource; the mark is one byte, copied by the call.
+    unsafe {
+        let _ = texture.SetPrivateData(&CASTABLE_KEY, 1, Some(std::ptr::from_ref(&mark).cast()));
+    }
+}
+
+/// Whether a host texture was made castable by [`castable_made`].
+#[cfg(windows)]
+pub(crate) fn is_castable(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    let mut size = 1u32;
+    let mut mark = 0u8;
+    // SAFETY: a live resource; the mark is one byte, written by the call.
+    unsafe {
+        texture
+            .GetPrivateData(&CASTABLE_KEY, &mut size, Some(std::ptr::from_mut(&mut mark).cast()))
+            .is_ok()
+    }
+}
+
+/// A castable texture of `d` if the share is on and `d` is of [`castable_kind`]:
+/// `CreateCommittedResource3` with the castable list [`CASTABLE_32`], layout
+/// COMMON. `None` (and counted) if it is refused: the texture is made as before.
+#[cfg(windows)]
+fn castable_made(
+    device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+    d: &ResourceDesc,
+) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::*;
+    if !alias_share_on() || !alias_cast_on() || !castable_kind(d.format, d.flags, d.sample_count) {
+        return None;
+    }
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    // SAFETY: a plain copy of the description's words (same layout, checked by size).
+    let plain = unsafe { &*std::ptr::from_ref(d).cast::<D3D12_RESOURCE_DESC>() };
+    let d1 = D3D12_RESOURCE_DESC1 {
+        Dimension: plain.Dimension,
+        Alignment: plain.Alignment,
+        Width: plain.Width,
+        Height: plain.Height,
+        DepthOrArraySize: plain.DepthOrArraySize,
+        MipLevels: plain.MipLevels,
+        Format: plain.Format,
+        SampleDesc: plain.SampleDesc,
+        Layout: plain.Layout,
+        Flags: plain.Flags,
+        SamplerFeedbackMipRegion: D3D12_MIP_REGION::default(),
+    };
+    let castables = CASTABLE_32.map(|f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32));
+    let result = (|| -> windows::core::Result<_> {
+        use windows::core::Interface;
+        let device10: ID3D12Device10 = device.cast()?;
+        let mut out: Option<ID3D12Resource> = None;
+        // SAFETY: the description and the castable list live across the call;
+        // the out pointer is ours.
+        unsafe {
+            device10.CreateCommittedResource3(
+                &heap,
+                crate::host::not_resident(),
+                &d1,
+                D3D12_BARRIER_LAYOUT_COMMON,
+                None,
+                None::<&ID3D12ProtectedResourceSession>,
+                Some(&castables),
+                &mut out,
+            )?;
+        }
+        out.ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(-2147467259)))
+    })();
+    match result {
+        Ok(texture) => {
+            SHARE[0].fetch_add(1, Relaxed);
+            mark_castable(&texture);
+            Some(texture)
+        }
+        Err(e) => {
+            SHARE[1].fetch_add(1, Relaxed);
+            tracing::warn!(error = %e, format = d.format, "a castable texture was refused: made as before (VICTORY_ALIAS_SHARE)");
+            None
+        }
+    }
+}
+
+/// Whether a copy may be shared: castable, or the castable create is off
+/// (`VICTORY_ALIAS_CAST=0`, the share alone).
+#[cfg(windows)]
+fn shares_ok(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> bool {
+    !alias_cast_on() || is_castable(texture)
+}
+
+/// Whether a placed view's texture takes the host copy of the texture it
+/// lies over (`VICTORY_ALIAS_SHARE`): the source must be castable, one
+/// level and one layer of the same level shape, not tiled, and based at
+/// level 0. Makes the source's copy if it is not made.
+#[cfg(windows)]
+fn shared_made(this: This, make: bool) -> Option<Made> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !make || !alias_share_on() {
+        return None;
+    }
+    let source = alias_of(this)?;
+    let (copy, twin) = hosted(source, true)?;
+    if copy.tiled.is_some() || copy.base != 0 || !shares_ok(&copy.texture) {
+        SHARE[3].fetch_add(1, Relaxed);
+        return None;
+    }
+    copy.shared.store(true, Relaxed);
+    SHARE[2].fetch_add(1, Relaxed);
+    Some((copy, twin))
+}
+
+/// Whether the host copy of title texture `this` is shared with another
+/// texture (diagnostics of the alias copy, [`shared_made`]).
+#[cfg(windows)]
+pub(crate) fn shares_copy(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    made_copy(this).is_some_and(|copy| copy.shared.load(Relaxed))
+}
+
+/// Whether a castable view of `texture` in format `view` (its own format
+/// `own`) is allowed: [`castable_to`] (a view of a shared copy keeps its
+/// format). Counted when it is.
+#[cfg(windows)]
+pub(crate) fn castable_view(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, own: u32, view: u32, unordered: bool) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !alias_share_on() || view == own || !castable_to(own, view, unordered) || !shares_ok(texture) {
+        return false;
+    }
+    SHARE[5].fetch_add(1, Relaxed);
+    true
+}
+
+/// The formats a castable copy of format `own` may be viewed in: any of
+/// [`CASTABLE_32`] for shader views, and not R9G9B9E5 for unordered views
+/// (no card writes it that way).
+pub(crate) fn castable_to(own: u32, view: u32, unordered: bool) -> bool {
+    const R9G9B9E5: u32 = 67;
+    (CASTABLE_32.contains(&own)) && CASTABLE_32.contains(&view) && !(unordered && view == R9G9B9E5)
+}
+
 #[cfg(windows)]
 fn hosted(this: This, make: bool) -> Option<Made> {
     use std::sync::atomic::Ordering::Relaxed;
@@ -1564,6 +1748,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         return None;
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    if made.is_none()
+        && let Some(shared) = shared_made(this, make)
+    {
+        *made = Some(shared);
+        crate::descriptor::texture_made(this as usize);
+    }
     if made.is_none() {
         if !make || r.host.refused.load(Relaxed) {
             return None;
@@ -1644,7 +1834,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 "depth texture with unordered access"
             );
         }
-        let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
+        let state = if is_castable(&texture) {
+            0
+        } else {
+            crate::host::legal_state(&texture, crate::host::texture_state(r.host.state))
+        };
         let mut host = match tiled {
             Some(tiled) => HostTexture::new_tiled(texture, state, tiled),
             None => HostTexture::new(texture, state),
@@ -2427,6 +2621,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            shared: Default::default(),
         }
     }
 
@@ -2452,6 +2647,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            shared: Default::default(),
         }
     }
 }
@@ -2647,6 +2843,9 @@ fn host_texture_as(
                 &mut texture,
             )
         }
+    } else if let Some(t) = castable_made(&host.device, &d) {
+        texture = Some(t);
+        Ok(())
     } else {
         // SAFETY: the description has the host layout (checked size, same
         // fields); the out pointer is ours.
@@ -2954,6 +3153,31 @@ impl Drop for Resource {
     }
 }
 
+/// Diagnostics: logs the R32_UINT (42) textures the title creates through
+/// `method`, once per distinct shape (flags, size, levels, dimension).
+#[cfg(feature = "diagnostics")]
+fn log_r32_uint(method: &'static str, d: &ResourceDesc) {
+    const R32_UINT: u32 = 42;
+    if d.format != R32_UINT {
+        return;
+    }
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<(&'static str, u32, u32, u32, u32, u32, u32)>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let key = (method, d.dimension, d.flags, d.width as u32, d.height, u32::from(d.mip_levels), u32::from(d.depth_or_array_size));
+    if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+        tracing::info!(
+            method,
+            dimension = d.dimension,
+            flags = format_args!("{:#x}", d.flags),
+            width = d.width,
+            height = d.height,
+            levels = d.mip_levels,
+            layers = d.depth_or_array_size,
+            "an R32_UINT texture the title creates (first time for this method and shape)"
+        );
+    }
+}
+
 pub(crate) extern "system" fn create_committed(
     _: This,
     heap: *const HeapProperties,
@@ -2968,6 +3192,8 @@ pub(crate) extern "system" fn create_committed(
     let (Some(&heap), Some(&desc)) = (unsafe { (heap.as_ref(), desc.as_ref()) }) else {
         return E_INVALIDARG;
     };
+    #[cfg(feature = "diagnostics")]
+    log_r32_uint("committed", &desc);
     let Some(info) = footprint(&desc) else {
         tracing::warn!(?desc, "no size for this resource");
         return E_INVALIDARG;
@@ -3001,6 +3227,7 @@ pub(crate) extern "system" fn create_committed(
 /// session, castable format count, castable formats, iid, out)`. The host
 /// copy starts in the common state, as layouts are not tracked.
 #[allow(clippy::too_many_arguments)] // the method's own arguments
+#[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
 pub(crate) extern "system" fn create_committed3(
     this: This,
     heap: *const HeapProperties,
@@ -3009,12 +3236,37 @@ pub(crate) extern "system" fn create_committed3(
     _layout: u32,
     clear: *const c_void,
     _protected: This,
-    _castable_count: u32,
-    _castable: *const u32,
+    castable_count: u32,
+    castable: *const u32,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
     const COMMON: u32 = 0;
+    #[cfg(feature = "diagnostics")]
+    if !desc.is_null() {
+        static SAID: std::sync::Mutex<std::collections::BTreeSet<(u32, u32, Vec<u32>)>> =
+            std::sync::Mutex::new(std::collections::BTreeSet::new());
+        // SAFETY: the title passes `castable_count` formats (none when 0).
+        let list: Vec<u32> = if castable_count == 0 || castable.is_null() {
+            Vec::new()
+        } else {
+            unsafe { std::slice::from_raw_parts(castable, castable_count as usize) }.to_vec()
+        };
+        // SAFETY: the title passes a whole description.
+        let d = unsafe { &*desc };
+        let key = (d.format, d.dimension, list.clone());
+        if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+            tracing::info!(
+                format = d.format,
+                dimension = d.dimension,
+                width = d.width,
+                height = d.height,
+                levels = d.mip_levels,
+                castable = ?list,
+                "a committed texture made through the enhanced-barrier method: the castable formats the title passed (first time for this format, dimension and list)"
+            );
+        }
+    }
     create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
 }
 
@@ -3076,6 +3328,8 @@ pub(crate) extern "system" fn create_at_address(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    #[cfg(feature = "diagnostics")]
+    log_r32_uint("at address", &desc);
     if address == 0 {
         return E_INVALIDARG;
     }
@@ -3262,7 +3516,36 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    log_placed_r9(out);
     Some(out)
+}
+
+/// Diagnostics (H7c item 5): logs each distinct flags and host format of a
+/// texture the title places in R9G9B9E5 (67), the format it samples its light
+/// through, once per combination.
+#[cfg(feature = "diagnostics")]
+fn log_placed_r9(out: This) {
+    let r = resource(out);
+    if r.desc.format != 67 {
+        return;
+    }
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<(u32, u32, u32)>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let Some(host) = host_resource(out) else {
+        return;
+    };
+    // SAFETY: a live resource.
+    let host_format = unsafe { host.GetDesc() }.Format.0 as u32;
+    let key = (r.desc.flags, r.desc.dimension, host_format);
+    if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(key) {
+        tracing::info!(
+            flags = format_args!("{:#x}", r.desc.flags),
+            dimension = r.desc.dimension,
+            host_format,
+            "a texture the title places in R9G9B9E5 (67): its flags and the host format it was made with (first time for this combination; H7c item 5)"
+        );
+    }
 }
 
 pub(crate) extern "system" fn create_placed(
@@ -3279,6 +3562,8 @@ pub(crate) extern "system" fn create_placed(
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    #[cfg(feature = "diagnostics")]
+    log_r32_uint("placed", &desc);
     if heap.is_null() {
         return E_INVALIDARG;
     }

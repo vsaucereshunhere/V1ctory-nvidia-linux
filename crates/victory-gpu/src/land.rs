@@ -485,6 +485,10 @@ pub(crate) struct Notes {
     /// Per piece put beside the guards, all of it: its 64 KiB block and the
     /// copy it was landed through (which the job holds until the flush).
     landed: Vec<(usize, *const crate::shadow::Shadow)>,
+    #[cfg(feature = "diagnostics")]
+    alias_lands: Vec<crate::geometry_probe::order::Pending>,
+    #[cfg(feature = "diagnostics")]
+    treatment_lands: Vec<crate::geometry_probe::suppress::Pending>,
 }
 
 // SAFETY: the pointers are used by the job that has the notes, in `flush`.
@@ -522,7 +526,26 @@ impl Notes {
             return;
         }
         let noting = std::time::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        self.treatment_lands.retain(crate::geometry_probe::suppress::Pending::still_guarded);
+        #[cfg(feature = "diagnostics")]
+        let mut aliases_before = Vec::new();
+        #[cfg(feature = "diagnostics")]
+        let (now, blocks) = if self.treatment_lands.is_empty() {
+            crate::watch::landed_beside(&self.pages, &self.spans)
+        } else {
+            crate::watch::landed_beside_record(&self.pages, &self.spans, Some(&mut aliases_before))
+        };
+        #[cfg(not(feature = "diagnostics"))]
         let (now, blocks) = crate::watch::landed_beside(&self.pages, &self.spans);
+        #[cfg(feature = "diagnostics")]
+        for pending in self.alias_lands.drain(..) {
+            crate::geometry_probe::order::publish(pending, now);
+        }
+        #[cfg(feature = "diagnostics")]
+        if !self.treatment_lands.is_empty() {
+            crate::geometry_probe::suppress::publish(self.treatment_lands.drain(..), now, &aliases_before);
+        }
         TAKEN[0].fetch_add(blocks.len() as u64, Ordering::Relaxed);
         if taken() {
             for (block, before) in blocks {
@@ -560,9 +583,10 @@ pub(crate) unsafe fn piece(
     take: bool,
     notes: &mut Notes,
     copy: *const crate::shadow::Shadow,
+    fetched_after: u64,
 ) -> u64 {
     // SAFETY: the caller's.
-    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy) }
+    unsafe { piece_at(title, now, held, parts, take, notes, beside_on(), copy, fetched_after) }
 }
 
 /// [`piece`], and whether a view of ours is looked for.
@@ -578,6 +602,7 @@ unsafe fn piece_at(
     notes: &mut Notes,
     beside: bool,
     copy: *const crate::shadow::Shadow,
+    _fetched_after: u64,
 ) -> u64 {
     let Some(end) = parts.last().map(|p| p.1) else {
         return 0;
@@ -617,6 +642,8 @@ unsafe fn piece_at(
     let since = crate::watch::changes();
     let (mut pages, mut new_pages, mut blocks, mut dwords, mut missing) = (0, 0u64, 0, 0, 0);
     let mut span: Option<(usize, usize)> = None;
+    #[cfg(feature = "diagnostics")]
+    let trace_backing = crate::geometry_probe::backing::observing(title, end);
     for_pages(title, parts, |from, n| {
         pages += 1;
         if !differing[(title + from) / PAGE - base] {
@@ -624,6 +651,8 @@ unsafe fn piece_at(
         }
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
+        #[cfg(feature = "diagnostics")]
+        let backing = trace_backing.then(|| crate::geometry_probe::backing::Observation::before(title + from, into.wrapping_add(from), n));
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
         let mut done = merge(take && beside.is_some());
         if !done.there && beside.is_none() {
@@ -643,6 +672,23 @@ unsafe fn piece_at(
             done.dwords = put;
             // (What was new to the first try was new.)
             done.new = done.new.max(1);
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(backing) = backing {
+            if take && beside.is_some() && done.there && done.dwords != 0 {
+                let id = unsafe { copy.as_ref() }.map_or(0, |copy| copy.id());
+                notes.alias_lands.extend(backing.relay_words(id, _fetched_after, now.wrapping_add(from) as usize));
+                if id != 0 && crate::geometry_probe::suppress::active() {
+                    notes.treatment_lands.extend(backing.treatment_lands(id, _fetched_after, now.wrapping_add(from) as usize));
+                }
+            }
+            backing.finish(
+                if take { "relay merge into title" } else { "shared buffer copy-back into title" },
+                || format!("fetched_after={_fetched_after} copy={} beside={} stored_dwords={} mapped={}",
+                    // SAFETY: piece's caller holds this copy for the call; tests may pass null.
+                    unsafe { copy.as_ref() }.map_or(0, |copy| copy.id()), beside.is_some(), done.dwords, done.there),
+                Some(now.wrapping_add(from) as usize),
+            );
         }
         blocks += done.new;
         dwords += done.dwords;

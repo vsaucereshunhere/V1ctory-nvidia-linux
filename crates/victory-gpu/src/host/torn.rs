@@ -164,6 +164,213 @@ pub(super) fn folded(result: u32) -> u32 {
     result >> 1
 }
 
+/// A diagnostic stamp captured when the compare is prepared, not inferred
+/// later from whichever virtual mapping happens to exist at landing.
+#[cfg(feature = "diagnostics")]
+pub(super) struct AliasCompare {
+    copy: u64,
+    focus: crate::geometry_probe::backing::Focus,
+    piece: u32,
+    result: Option<usize>,
+    picked: bool,
+    submission: u64,
+    sent_as: u64,
+    live: bool,
+}
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn alias_compares(ranges: &[CardRange], submission: u64, sent_as: u64) -> Vec<AliasCompare> {
+    use crate::geometry_probe::backing::{focus, live_focus, treatment_focus};
+    let mut out = Vec::new();
+    for r in ranges {
+        let base = r.shadow.span().0 as usize;
+        let (a, b) = r.declared;
+        let len = b.saturating_sub(a);
+        for (focus, live) in focus(a, len).into_iter().map(|f| (f, false))
+            .chain(live_focus(a, len).chain(treatment_focus(a, len)).map(|f| (f, true)))
+        {
+            let Some(mut at) = focus.from.checked_sub(base) else { continue };
+            let end = at + focus.bytes;
+            while at < end {
+                let piece = r.shadow.card_piece_of(at);
+                let stop = r.shadow.card_hashed(piece).1.min(end);
+                if stop <= at {
+                    break;
+                }
+                if let Some(i) = piece.checked_sub(r.span.first).filter(|&i| i < r.span.pieces) {
+                    let from = base + at;
+                    let focus = crate::geometry_probe::backing::Focus {
+                        from, offset: focus.offset + (from - focus.from) as u64, bytes: stop - at, ..focus
+                    };
+                    let result = r.compared.then_some((r.at + i) as usize);
+                    out.push(AliasCompare { copy: r.shadow.id(), focus, piece, result, picked: r.picked, submission, sent_as, live });
+                }
+                at = stop;
+            }
+        }
+    }
+    out
+}
+
+#[cfg(feature = "diagnostics")]
+pub(super) fn alias_results(plans: &[(&CardPlan, u64)], differs: &[u32]) {
+    for (plan, fence) in plans {
+        for s in &plan.alias_compares {
+            if s.live {
+                continue;
+            }
+            let value = s.result.and_then(|i| differs.get(i)).copied();
+            tracing::info!(
+                submission = s.submission, sent_as = s.sent_as, fence, copy = s.copy, piece = s.piece, picked = s.picked,
+                section = format_args!("{:#x}", s.focus.section), generation = s.focus.generation,
+                offset = format_args!("{:#x}", s.focus.offset), focus_va = format_args!("{:#x}", s.focus.from),
+                focus_bytes = s.focus.bytes, changed = ?value.map(flagged), hash = ?value.map(folded),
+                "geometry alias end-of-flight compare"
+            );
+        }
+    }
+}
+
+/// State of the already fetched bytes; don't widen the fetch or retry it.
+/// A side queue's `after` is a lower bound, not a producer timestamp.
+#[cfg(feature = "diagnostics")]
+pub(super) unsafe fn alias_fetch(
+    plans: &[(&CardPlan, u64)], differs: &[u32], pieces: &[Landed], data: usize, after: u64, side_queue: bool,
+) {
+    use crate::geometry_probe::{backing::focus, writer::signature};
+    for (shadow, lo, hi, dst) in pieces {
+        let base = shadow.span().0 as usize;
+        // SAFETY: the caller holds the completed fetch mapping.
+        let fetched = unsafe { std::slice::from_raw_parts((data + *dst as usize) as *const u8, hi - lo) };
+        let live = crate::geometry_probe::live::active();
+        let treatment = crate::geometry_probe::suppress::active();
+        if live || treatment {
+            let piece = shadow.card_piece_of(*lo);
+            if shadow.card_hashed(piece) == (*lo, *hi) {
+                let copy = shadow.id();
+                let mut actual = None;
+                for s in plans.iter().flat_map(|(p, _)| &p.alias_compares)
+                    .filter(|s| s.live && !s.picked && s.copy == copy && s.piece == piece && s.sent_as == after)
+                {
+                    let Some(value) = s.result.and_then(|i| differs.get(i)).copied() else { continue };
+                    if *actual.get_or_insert_with(|| hash(fetched)) != folded(value) {
+                        continue;
+                    }
+                    let f = s.focus;
+                    if !crate::geometry_probe::backing::mapped(f.from, f.bytes).contains(&f) {
+                        continue;
+                    }
+                    let start = f.from - base - lo;
+                    let raw = &fetched[start..start + f.bytes];
+                    if treatment {
+                        crate::geometry_probe::suppress::verified(f, copy, s.sent_as, raw);
+                    }
+                    if live {
+                        tracing::info!(
+                            submission = s.submission, sent_as = s.sent_as, copy, side_queue, changed_piece = flagged(value),
+                            section = f.section, generation = f.generation, offset = f.offset, from = f.from,
+                            data = %crate::geometry_probe::values::Hex(raw), "geometry live verified fetch"
+                        );
+                    }
+                }
+            }
+        }
+        for f in focus(base + *lo, hi - lo) {
+            let piece = shadow.card_piece_of(f.from - base);
+            let copy = shadow.id();
+            let same_backing = |s: &&AliasCompare| {
+                !s.live && s.copy == copy && s.piece == piece && !s.picked
+                    && s.focus.section == f.section && s.focus.generation == f.generation
+                    && s.focus.offset < f.offset + f.bytes as u64 && f.offset < s.focus.offset + s.focus.bytes as u64
+            };
+            let compare = plans.iter().flat_map(|(p, _)| &p.alias_compares).filter(same_backing).next_back();
+            let full_compare = shadow.card_hashed(piece) == (*lo, *hi);
+            let expected = compare.and_then(|s| s.result).and_then(|i| differs.get(i)).copied().map(folded);
+            let raw = &fetched[f.from - base - lo..f.from - base - lo + f.bytes];
+            let fetched_hash = full_compare.then(|| hash(fetched));
+            if let Some(s) = compare && s.sent_as == after && expected.is_some() && expected == fetched_hash {
+                crate::geometry_probe::order::sampled(f, copy, s.sent_as, raw);
+            }
+            tracing::info!(
+                copy, piece, fetched_after = after, side_queue, compared_submission = ?compare.map(|s| s.submission),
+                compared_after = ?compare.map(|s| s.sent_as), ?expected, ?fetched_hash,
+                section = format_args!("{:#x}", f.section), generation = f.generation, offset = format_args!("{:#x}", f.offset),
+                focus_va = format_args!("{:#x}", f.from), focus_bytes = f.bytes, signature = signature(raw),
+                "geometry alias completed relay fetch"
+            );
+        }
+    }
+}
+
+/// Compare the existing readback of already-fetched whole geometry pieces
+/// with their last recorded end-of-flight hash. Unlike `Check` this never
+/// widens a fetch, changes the suspects, or asks for another fetch.
+///
+/// # Safety
+/// `data` is the completed fetch mapping for `pieces` and stays live here.
+#[cfg(feature = "diagnostics")]
+pub(super) unsafe fn geometry_fetch(
+    plans: &[(&CardPlan, u64)],
+    differs: &[u32],
+    pieces: &[Landed],
+    data: usize,
+    after: u64,
+    side_queue: bool,
+) {
+    use crate::geometry_probe::writes::{Watch, origins_armed};
+    if !origins_armed() {
+        return;
+    }
+    let Some(watch) = Watch::current() else { return };
+    let mut targets = HashMap::new();
+    for (copy, lo, hi, offset) in pieces {
+        let (base, _) = copy.span();
+        if !watch.matches(Some(copy.id()), base + *lo as u64, (*hi - *lo) as u64) {
+            continue;
+        }
+        let piece = copy.card_piece_of(*lo);
+        if copy.card_hashed(piece) == (*lo, *hi) {
+            targets.insert((copy.id(), piece), (base + *lo as u64, hi - lo, *offset, None));
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    for (plan, _) in plans {
+        for r in plan.ranges.iter().filter(|r| r.compared && !r.picked && watch.has_copy(r.shadow.id())) {
+            for p in 0..r.span.pieces {
+                if let Some(target) = targets.get_mut(&(r.shadow.id(), r.span.first + p))
+                    && let Some(&d) = differs.get((r.at + p) as usize)
+                {
+                    target.3 = Some((plan.sent_as, folded(d)));
+                }
+            }
+        }
+    }
+    let (mut match_count, mut differ_count) = (0, 0);
+    for ((copy, _), (from, bytes, offset, expected)) in targets {
+        let Some((compared_after, expected)) = expected else { continue };
+        // SAFETY: whole piece in the completed fetch, as guaranteed above.
+        let data = unsafe { std::slice::from_raw_parts((data + offset as usize) as *const u8, bytes) };
+        let got = hash(data);
+        if got == expected {
+            match_count += 1;
+            continue;
+        }
+        differ_count += 1;
+        if differ_count <= 64 {
+            tracing::info!(
+                copy, from = format_args!("{from:#x}"), bytes, compared_after, fetched_after = after,
+                side_queue, expected = format_args!("{expected:#x}"), got = format_args!("{got:#x}"),
+                "geometry bank relay readback changed since compare"
+            );
+        }
+    }
+    if match_count + differ_count != 0 {
+        tracing::info!(fetched_after = after, side_queue, match_count, differ_count, "geometry bank relay readback tally");
+    }
+}
+
 /// The hash the compare on the card ([`CARD_COMPARE`]) makes of a piece
 /// that holds `bytes` (a multiple of 16 of them), as [`folded`].
 pub(super) fn hash(bytes: &[u8]) -> u32 {

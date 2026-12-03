@@ -171,6 +171,86 @@ pub(crate) struct IndexView {
     format: u32,
 }
 
+/// A confirmed skinning producer or mesh consumer. The title's job record
+/// selects a bank and byte offset inside the large views both shaders bind.
+#[cfg(feature = "diagnostics")]
+pub(crate) struct GeometryJob {
+    recorded: u64,
+    shader: &'static str,
+    producer: bool,
+    word: u64,
+    banks: [(u64, u64); 2],
+}
+
+#[cfg(feature = "diagnostics")]
+impl GeometryJob {
+    pub(crate) fn focused() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_GEOMETRY_JOBS").is_some_and(|v| v == "1"))
+    }
+
+    pub(crate) fn armed() -> bool {
+        static TRIGGER: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+        let Some(trigger) = TRIGGER.get_or_init(|| {
+            std::env::var_os("VICTORY_GEOMETRY_TRACE").filter(|v| !v.is_empty()).map(Into::into)
+        }) else {
+            return false;
+        };
+        thread_local! {
+            static ARMED: std::cell::Cell<(u64, bool)> = const { std::cell::Cell::new((u64::MAX, false)) };
+        }
+        let frame = crate::frame::current();
+        ARMED.with(|armed| {
+            if armed.get().0 != frame {
+                armed.set((frame, trigger.is_file()));
+            }
+            armed.get().1
+        })
+    }
+
+    /// Observe title-side job metadata after the ordinary submit preparation,
+    /// without scheduling another refresh, barrier, or wait. This does not
+    /// read the GPU header or the consumer's bound constants.
+    pub(crate) fn observe(&self, list: u64) {
+        let mut bytes = [0; 8];
+        let len = if self.producer { 8 } else { 4 };
+        let frame = crate::frame::current();
+        let role = if self.producer { "producer" } else { "consumer" };
+        if !crate::host::read_into(self.word as *const u8, &mut bytes[..len]) {
+            tracing::info!(
+                frame, recorded = self.recorded, list, role, shader = self.shader,
+                input = format_args!("{:#x}", self.word), "geometry job: unreadable"
+            );
+            return;
+        }
+        let word = u32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let bank = usize::from(word & 0x0300_0000 != 0);
+        let offset = u64::from((word & 0x00ff_ffff) << 4);
+        let (base, size) = self.banks[bank];
+        let address = (size.saturating_sub(offset) >= 4).then(|| base + offset);
+        let vertices = self.producer.then(|| u32::from_le_bytes(bytes[4..].try_into().unwrap()));
+        tracing::info!(
+            frame, recorded = self.recorded, list, role, shader = self.shader, input = format_args!("{:#x}", self.word),
+            word = format_args!("{word:#x}"), bank, offset = format_args!("{offset:#x}"),
+            header = format_args!("{:#x}", address.unwrap_or_default()), in_bounds = address.is_some(),
+            ?vertices, "geometry job"
+        );
+    }
+}
+
+/// Color-pass PreSkinD programs observed at Marbles and checked against
+/// their native instructions for the same position-bank layout.
+#[cfg(feature = "diagnostics")]
+fn geometry_color_shader(hash: &str) -> Option<&'static str> {
+    const COLOR: &[&str] = &[
+        "005fe88ec1bdc0c7", "093c64546c55554e", "0979c5189155cf3f", "1fc487e9f57bd180",
+        "235e56869c1ea883", "3595cb5d04957f19", "4ee6e34d8e008c63", "51ff151f75cd5759",
+        "5bd95fdec765c0d6", "882797cbb4999358", "994f3767080d25e7", "a4fcba2259cdaae0",
+        "d84e50dad3dc0a3e", "ef5409053e14aa82", "f5e47a113186781b", "f841ad74ec6e7367",
+    ];
+    COLOR.iter().copied().find(|&known| known == hash)
+}
+
 /// Host states of a depth target, and of a texture shaders read.
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
@@ -555,6 +635,8 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    #[cfg(feature = "diagnostics")]
+    alias_skin_submit: Option<crate::geometry_probe::order::SkinSubmit>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -1667,6 +1749,10 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _span_all = crate::timeline::span("bind");
+        #[cfg(feature = "diagnostics")]
+        {
+            self.alias_skin_submit = None;
+        }
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
         {
@@ -1776,6 +1862,23 @@ impl State {
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            if compute && (crate::geometry_probe::order::submit_mode() && crate::geometry_probe::backing::order_active()
+                || crate::geometry_probe::suppress::active())
+            {
+                let shader = match stage.shader.hash.as_str() {
+                    "3a79195f06d3ed85" => Some("3a79195f06d3ed85"),
+                    "512416d975ace48b" => Some("512416d975ace48b"),
+                    _ => None,
+                };
+                if let Some(shader) = shader
+                    && t.threads == Some([32, 1, 1])
+                    && let Some(&(_, first)) = made.iter().find(|&&(slot, _)| slot == 1)
+                {
+                    let job = self.alias_skin_job(shader, first);
+                    self.alias_skin_submit = job;
+                }
             }
             if stage.shader.ambient.is_some() {
                 self.ambient_tables.clear();
@@ -3494,6 +3597,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(feature = "diagnostics")]
+        self.geometry_trace(list, false, || format!("dispatch {x}x{y}x{z} flags={flags:#x}"));
+        #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_builder(self.pipeline as This) {
             crate::capture::op(list as *const _ as usize, || format!("builder {}", p.name));
             self.list_dropped_roots([x, y, z]);
@@ -3515,8 +3620,22 @@ impl State {
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
         }
+        #[cfg(feature = "diagnostics")]
+        if x != 0 && y != 0 && z != 0 {
+            self.geometry_uav_candidates(list, p);
+        }
+        #[cfg(feature = "diagnostics")]
+        if x != 0 && y == 1 && z == 1 && let Some(mut job) = self.alias_skin_submit.take() {
+            job.groups = x;
+            list.note_alias_skin(job);
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        if x != 0 && y != 0 && z != 0 && self.geometry_gpu_probe(list, p) {
+            self.host_pipeline = 0;
+            self.host_roots[1] = 0;
+        }
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -3958,6 +4077,8 @@ impl State {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                    #[cfg(feature = "diagnostics")]
+                    self.geometry_trace(list, false, || format!("mesh {x}"));
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
@@ -4064,6 +4185,371 @@ impl State {
             &self.compute
         } else {
             &self.graphics
+        }
+    }
+
+    /// `VICTORY_GEOMETRY_TRACE=<trigger file>`: observe selected operations
+    /// while the file exists. Record requested title ranges and any existing
+    /// object copy, without allocating shadows or reading their contents.
+    #[cfg(feature = "diagnostics")]
+    fn geometry_trace(&self, list: &HostList, indexed: bool, operation: impl FnOnce() -> String) {
+        use std::fmt::Write;
+        if !GeometryJob::armed() {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if crate::geometry_probe::backing::order_active() || crate::geometry_probe::live::active() {
+            self.geometry_alias_candidates(list, p);
+        }
+        if crate::geometry_probe::suppress::active() && !crate::geometry_probe::live::active()
+            && !crate::geometry_probe::backing::order_active()
+        {
+            return;
+        }
+        if crate::geometry_probe::writer::enabled() {
+            if p.compute && p.stages.first().is_some_and(|s| {
+                matches!(s.shader.hash.as_str(), "3a79195f06d3ed85" | "512416d975ace48b" | "cf9ea039f3cdb04d")
+            }) && let Some(&Root::Table(table)) = self.roots_ref(true).first()
+            {
+                for slot in [192, 200] {
+                    if let Some((at, len)) = crate::descriptor::view(table + slot * 4)
+                        .as_ref().and_then(crate::descriptor::host::buffer_range)
+                    {
+                        crate::geometry_probe::writer::track(at, len);
+                    }
+                }
+            }
+            return;
+        }
+        if GeometryJob::focused() {
+            self.geometry_job(list, p);
+            return;
+        }
+        if !p.stages.iter().any(|stage| stage.shader.geometry_candidate()) {
+            return;
+        }
+        let frame = crate::frame::current();
+        let colors = self.targets.iter().filter(|&&t| t != 0).count();
+        let (bucket, pass) = if p.compute {
+            (0, "compute")
+        } else if colors == 0 && self.depth != 0 {
+            (1, "depth-only")
+        } else {
+            (2, "graphics")
+        };
+        const LIMIT: u32 = 96;
+        static COUNTS: std::sync::Mutex<(u64, [u32; 3])> = std::sync::Mutex::new((0, [0; 3]));
+        let serial = {
+            let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+            if counts.0 != frame {
+                *counts = (frame, [0; 3]);
+            }
+            counts.1[bucket] = counts.1[bucket].saturating_add(1);
+            counts.1[bucket]
+        };
+        if serial > LIMIT {
+            if serial == LIMIT + 1 {
+                tracing::info!(frame, pass, limit = LIMIT, "geometry trace: per-pass limit reached");
+            }
+            return;
+        }
+        let mut buffers = String::new();
+        let mut range = |label: &str, address: u64, size: u64, detail: u32| {
+            let copy = crate::shadow::peek(address, size).map(|s| s.id());
+            let _ = write!(buffers, " {label}={address:#x}+{size:#x}/{detail} copy={copy:?}");
+        };
+        if !p.compute {
+            for (slot, v) in self.vertex.iter().enumerate() {
+                if p.slots & (1 << slot) != 0 {
+                    range(&format!("vb{slot}"), v.address, u64::from(v.size), v.stride);
+                }
+            }
+            if indexed {
+                range("ib", self.index.address, u64::from(self.index.size), self.index.format);
+            }
+        }
+        let roots = self.roots_ref(p.compute);
+        for stage in &p.stages {
+            for (kind, slots) in [("cbv", &stage.root_cbvs), ("srv", &stage.root_srvs), ("uav", &stage.root_uavs)] {
+                for &(slot, _) in slots {
+                    if let Some(&Root::View(address)) = roots.get(usize::from(slot)) {
+                        range(&format!("{kind}{slot}"), address, 0, 0);
+                    }
+                }
+            }
+            for u in &stage.translated().used {
+                if u.root != RootType::Table {
+                    continue;
+                }
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else {
+                    continue;
+                };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                let Some(view) = crate::descriptor::view(handle) else {
+                    continue;
+                };
+                let span = match view {
+                    View::Constant(address, size) => Some((address, u64::from(size))),
+                    _ => crate::descriptor::host::buffer_range(&view),
+                };
+                if let Some((address, size)) = span {
+                    range(&format!("{:?}{}+{}", u.kind, u.slot, u.table_offset_dwords), address, size, 0);
+                }
+            }
+        }
+        tracing::info!(
+            frame, pass, serial, colors, depth = format_args!("{:#x}", self.depth),
+            shaders = %p.name, state = %p.state, operation = %operation(), buffers = %buffers,
+            "geometry trace"
+        );
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn geometry_alias_candidates(&self, list: &HostList, p: &HostPipeline) {
+        use crate::geometry_probe::{backing, live};
+        let roots = self.roots_ref(p.compute);
+        let live = live::active();
+        for stage in p.stages.iter().filter(|s| s.translated().stores) {
+            let find = |from: u64, bytes: u64| {
+                if live {
+                    list.note_live_uav(&stage.shader.hash, p.compute, from, bytes);
+                } else {
+                    for part in backing::focus(from as usize, bytes as usize) {
+                        list.note_alias_writer(&stage.shader.hash, &p.name, p.compute, part, from, bytes);
+                    }
+                }
+            };
+            for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table) {
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else { continue };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                if let Some((from, bytes)) = crate::descriptor::view(handle).as_ref().and_then(crate::descriptor::host::buffer_range) {
+                    find(from, bytes);
+                }
+            }
+            for &(slot, _) in &stage.root_uavs {
+                if let Some(&Root::View(from)) = roots.get(usize::from(slot))
+                    && let Some(copy) = crate::shadow::peek(from, 1)
+                {
+                    find(from, copy.left(from));
+                }
+            }
+        }
+    }
+
+    /// Only the real, snapshotted CBV slot selected by bind, and full
+    /// carded output views. Direct title CBVs and ambiguous copies fail closed.
+    #[cfg(feature = "diagnostics")]
+    fn alias_skin_job(&self, shader: &'static str, cbv_first: u32) -> Option<crate::geometry_probe::order::SkinSubmit> {
+        let roots = self.roots_ref(true);
+        let view = |slot: usize, dword: u64| {
+            let &Root::Table(table) = roots.get(slot)? else { return None };
+            crate::descriptor::view(table + 4 * dword)
+        };
+        let &Root::Table(table) = roots.get(1)? else { return None };
+        let heap = self.heap_of(table)?;
+        let View::Constant(src, size) = view(1, 64)? else { return None };
+        if size < 0x3c {
+            return None;
+        }
+        let bank = |slot| {
+            let (base, width) = crate::descriptor::host::buffer_range(&view(0, slot)?)?;
+            let copy = crate::shadow::peek(base, width)?;
+            (copy.span() == (base, width) && copy.carded()).then_some((copy.id(), base, width))
+        };
+        Some(crate::geometry_probe::order::SkinSubmit {
+            shader, cbv_src: src as usize, cbv_slot: (std::ptr::from_ref(heap) as usize, cbv_first / 32 + 8),
+            banks: [bank(192)?, bank(200)?], groups: 0,
+        })
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn geometry_job(&self, list: &HostList, p: &HostPipeline) {
+        let Some(stage) = p.stages.first() else { return };
+        // Decoded from these exact shader variants. Other programs need
+        // their own layout verified before their descriptors can be used.
+        let shader = match stage.shader.hash.as_str() {
+            "3a79195f06d3ed85" => "3a79195f06d3ed85",
+            "512416d975ace48b" => "512416d975ace48b",
+            "cf9ea039f3cdb04d" => "cf9ea039f3cdb04d",
+            hash => {
+                let Some(shader) = geometry_color_shader(hash) else { return };
+                shader
+            }
+        };
+        let view = |slot: usize, dword: u64| {
+            let &Root::Table(table) = self.roots_ref(p.compute).get(slot)? else { return None };
+            crate::descriptor::view(table + dword * 4)
+        };
+        let (offset, width, input, bank_slots) = if p.compute {
+            (0x34, 8, view(1, 64), [192, 200])
+        } else {
+            (0x54, 4, view(1, 0), [264, 672])
+        };
+        let (address, size) = match input {
+            Some(View::Constant(address, size)) => (address, u64::from(size)),
+            Some(view) => match crate::descriptor::host::buffer_range(&view) {
+                Some(span) => span,
+                None => return,
+            },
+            None => return,
+        };
+        if size < offset + width {
+            return;
+        }
+        let banks = bank_slots.map(|slot| view(0, slot).and_then(|v| crate::descriptor::host::buffer_range(&v)));
+        let [Some(a), Some(b)] = banks else { return };
+        let frame = crate::frame::current();
+        // Bounded independently so producers cannot bury consumers.
+        static COUNT: std::sync::Mutex<(u64, [u32; 2])> = std::sync::Mutex::new((0, [0; 2]));
+        let mut count = COUNT.lock().unwrap_or_else(|e| e.into_inner());
+        if count.0 != frame {
+            *count = (frame, [0; 2]);
+        }
+        let n = &mut count.1[usize::from(p.compute)];
+        *n = n.saturating_add(1);
+        let serial = *n;
+        drop(count);
+        if serial > 192 {
+            if serial == 193 {
+                tracing::info!(frame, producer = p.compute, "geometry job: recording cap reached");
+            }
+            return;
+        }
+        list.note_geometry_job(GeometryJob {
+            recorded: frame,
+            shader,
+            producer: p.compute,
+            word: address + offset,
+            banks: [a, b],
+        });
+    }
+
+    /// Sample GPU-visible bytes around the verified skinning operations.
+    /// Producer job metadata is independently filled from the title's CBV
+    /// source; the consumer's metadata is read from its buffer's GPU copy.
+    #[cfg(feature = "diagnostics")]
+    fn geometry_gpu_probe(&self, list: &HostList, p: &HostPipeline) -> bool {
+        use crate::geometry_probe as probe;
+        if !probe::enabled() || !GeometryJob::armed() {
+            return false;
+        }
+        let Some(stage) = p.stages.first() else { return false };
+        let shader = match stage.shader.hash.as_str() {
+            "3a79195f06d3ed85" => "3a79195f06d3ed85",
+            "512416d975ace48b" => "512416d975ace48b",
+            hash if !p.compute && self.targets.iter().any(|&target| target != 0) => {
+                let Some(shader) = geometry_color_shader(hash) else { return false };
+                shader
+            }
+            _ => return false,
+        };
+        if !probe::wanted(p.compute) {
+            return false;
+        }
+        let view = |slot: usize, dword: u64| {
+            let &Root::Table(table) = self.roots_ref(p.compute).get(slot)? else { return None };
+            crate::descriptor::view(table + dword * 4)
+        };
+        let bank = |dword| {
+            let (copy, address, len) = crate::descriptor::host::buffer_copy(&view(0, dword)?)?;
+            // Restrict the probe to the card-backed, raw, aligned banks.
+            copy.card_sides()?;
+            let gpu = copy.gpu(address);
+            let size = u32::try_from(len.min(copy.left(address))).ok()?;
+            (gpu.is_multiple_of(16) && size >= 48).then_some((copy, address, (gpu, size)))
+        };
+        let [slot_a, slot_b] = if p.compute { [192, 200] } else { [264, 672] };
+        let (Some((a, base_a, va)), Some((b, base_b, vb))) = (bank(slot_a), bank(slot_b)) else {
+            return false;
+        };
+        let mut source = None;
+        let mut exact_input = None;
+        let input = if p.compute {
+            let Some(View::Constant(address, size)) = view(1, 64) else { return false };
+            let bytes = if probe::live::enabled() { 8 } else { 4 };
+            if size < 0x34 + bytes {
+                return false;
+            }
+            let src = (address + 0x34) as *const u8;
+            let gpu = if probe::values::enabled() {
+                let Some((gpu, dst)) = list.scratch(u64::from(bytes)) else { return false };
+                list.defer_fill(dst, src, bytes as usize);
+                exact_input = Some(dst as usize);
+                gpu
+            } else {
+                let Some(gpu) = list.fill_scratch(src, 4) else { return false };
+                gpu
+            };
+            (gpu, 0)
+        } else {
+            let Some((copy, address, size)) = view(1, 0).as_ref().and_then(crate::descriptor::host::buffer_copy) else {
+                return false;
+            };
+            if size.min(copy.left(address)) < 0x58 {
+                return false;
+            }
+            let gpu = copy.gpu(address) + 0x54;
+            if !gpu.is_multiple_of(4) || copy.offset(address) + 0x54 < gpu % 16 {
+                return false;
+            }
+            source = Some(copy);
+            (gpu & !15, (gpu % 16) as u32)
+        };
+        let sample = probe::Sample {
+            frame: crate::frame::current(),
+            shader,
+            producer: p.compute,
+            bases: [base_a, base_b],
+            copies: [a.id(), b.id()],
+            sizes: [va.1, vb.1],
+            exact_input,
+        };
+        if !list.record_geometry_probe(input, [va, vb], sample) {
+            return false;
+        }
+        probe::writes::track([
+            probe::writes::Bank { copy: a.id(), from: base_a, bytes: u64::from(va.1) },
+            probe::writes::Bank { copy: b.id(), from: base_b, bytes: u64::from(vb.1) },
+        ]);
+        list.keep(&a.buffer);
+        list.keep(&b.buffer);
+        if let Some(source) = source {
+            list.keep(&source.buffer);
+        }
+        true
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn geometry_uav_candidates(&self, list: &HostList, p: &HostPipeline) {
+        if !crate::geometry_probe::writes::armed() {
+            return;
+        }
+        let mut stages = p.stages.iter().filter(|s| s.translated().stores).peekable();
+        if stages.peek().is_none() {
+            return;
+        }
+        let Some(watch) = crate::geometry_probe::writes::Watch::current() else { return };
+        let roots = self.roots_ref(p.compute);
+        for stage in stages {
+            for u in stage.translated().used.iter().filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Table) {
+                let Some(&Root::Table(table)) = roots.get(usize::from(u.slot)) else { continue };
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                if let Some((address, bytes)) = crate::descriptor::view(handle).as_ref().and_then(crate::descriptor::host::buffer_range)
+                    && watch.matches(None, address, bytes)
+                {
+                    list.note_geometry_writer(&stage.shader.hash, address, bytes);
+                }
+            }
+            for &(slot, _) in &stage.root_uavs {
+                if let Some(&Root::View(address)) = roots.get(usize::from(slot))
+                    && let Some(copy) = crate::shadow::peek(address, 1)
+                    && watch.matches(Some(copy.id()), address, copy.left(address))
+                {
+                    list.note_geometry_writer(&stage.shader.hash, address, copy.left(address));
+                }
+            }
         }
     }
 
@@ -4544,6 +5030,8 @@ impl State {
             };
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("draw {count}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            self.geometry_trace(list, false, || format!("draw {count}x{instances} first={from} instance={first_instance}"));
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -4649,6 +5137,10 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            #[cfg(feature = "diagnostics")]
+            self.geometry_trace(list, true, || {
+                format!("indexed {indices}x{instances} first={first} base={base} instance={first_instance}")
+            });
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -4879,6 +5371,8 @@ impl State {
                 why("no budget for the launch");
                 return false;
             }
+            #[cfg(feature = "diagnostics")]
+            self.geometry_trace(list, false, || format!("indirect mesh launch stride={stride} args={arguments:#x} copy={}", args.id()));
             self.drew(Some(p));
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return true;
@@ -4984,6 +5478,13 @@ impl State {
             why("prepare failed");
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        if kind == MESH && self.geometry_gpu_probe(list, p) {
+            // Compute roots were changed; the graphics roots were not.
+            self.host_roots[1] = 0;
+            // SAFETY: the probe is recorded on the same open list.
+            unsafe { list.list.SetPipelineState(&p.pso) };
+        }
         // A mesh call the launch stage does not take (a count buffer, more
         // than one record): the same pipeline without the stage.
         if kind == MESH
@@ -5004,10 +5505,16 @@ impl State {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
         #[cfg(feature = "diagnostics")]
+        self.geometry_trace(list, kind == INDEXED, || {
+            format!("indirect kind={kind} max={max} stride={stride} args={arguments:#x} copy={} count={count:#x?}", args.id())
+        });
+        #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
         if kind == MESH {
             self.mesh_scissor(list, true);
         }
+        #[cfg(feature = "diagnostics")]
+        self.geometry_uav_candidates(list, p);
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -5273,8 +5780,17 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            // A view whose copy is shared with its source (`VICTORY_ALIAS_SHARE`)
+            // reads the source's texels already: no copy.
+            let aliased = if crate::resource::alias_of(*resource as This).is_some()
+                && crate::resource::shares_copy(*resource as This)
+            {
+                crate::resource::SHARE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            } else {
+                crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source))
+            };
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0

@@ -4282,6 +4282,13 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
         return false;
     }
     // Every family has more than one format, its typeless one first.
+    // G1 alias share (`VICTORY_ALIAS_SHARE`): a view of a castable copy in
+    // one of its castable formats is the view the title asked for.
+    if let Some(format) = format.as_deref()
+        && crate::resource::castable_view(texture, own, format.0 as u32, unordered)
+    {
+        return true;
+    }
     let typeless = family(own) == own && family(own + 1) == own;
     if let Some(format) = format.as_deref_mut()
         && unordered

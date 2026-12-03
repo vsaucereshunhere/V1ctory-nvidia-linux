@@ -78,10 +78,17 @@ if [[ ! -f "$DLLS/d3d12core.dll" ]]; then
     DLLS=""
   fi
 fi
+DXGI="$DLLS/dxgi.dll"
+if [[ -n "$DLLS" && ! -f "$DXGI" ]]; then
+  # DXVK's dxgi is not in the release: take it from Steam's Proton Experimental, if there.
+  DXGI="$HOME/.local/share/Steam/steamapps/common/Proton - Experimental/files/lib/wine/dxvk/x86_64-windows/dxgi.dll"
+  [[ -f "$DXGI" ]] || die "DXVK's dxgi.dll (64-bit) is missing: put it in $REPO/dlls/ (the DXVK release, x64/dxgi.dll), or install Proton Experimental in Steam and run ./start.sh again."
+fi
 if [[ -n "$DLLS" ]]; then
-  for d in d3d12 d3d12core dxgi; do
+  for d in d3d12 d3d12core; do
     cmp -s "$DLLS/$d.dll" "$SYS/$d.dll" || cp -f "$DLLS/$d.dll" "$SYS/$d.dll"
   done
+  cmp -s "$DXGI" "$SYS/dxgi.dll" || cp -f "$DXGI" "$SYS/dxgi.dll"
 elif [[ ! -f "$SYS/d3d12core.dll" ]]; then
   die "vkd3d-proton is missing: use a release download (it carries it in dlls/) or see linux/README.md."
 fi
@@ -102,7 +109,7 @@ fi
 
 PLAY="$REPO/linux/play.sh"
 # --- Shaders, once per runtime version --------------------------------------------------
-EXE="$REPO/victory.exe"; [[ -f "$EXE" ]] || EXE="$REPO/target/x86_64-pc-windows-msvc/${BUILD:-release}/victory.exe"
+EXE="$REPO/victory.exe"; [[ -f "$EXE" ]] || EXE="$REPO/target/x86_64-pc-windows-msvc/${BUILD:-diag}/victory.exe"
 [[ -f "$EXE" ]] || die "victory.exe not found: unpack the whole release, or build it (see README.md)."
 stamp="$(sha256sum "$EXE" | cut -c1-16)"
 if [[ "$(cat "$WORK/.shaders-done" 2>/dev/null)" != "$stamp" ]]; then

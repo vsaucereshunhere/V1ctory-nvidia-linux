@@ -11,10 +11,13 @@ use std::path::{Component, Path, PathBuf};
 /// Marker file at the root of the source tree.
 pub const ROOT_MARKER: &str = ".victory-root";
 
-/// The source tree this binary was compiled from.
+/// The source tree this binary was compiled from. Empty: the build's own
+/// path is not compiled into the binary (it would name the builder's home
+/// folder, and it does not exist on another machine). The [`ROOT_MARKER`]
+/// check in [`ensure_outside_repo`] still covers a source tree: it has the
+/// marker file, so anything inside it is refused there.
 fn compiled_workspace_root() -> PathBuf {
-    // crates/victory-core -> workspace root
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..")
+    PathBuf::new()
 }
 
 #[derive(Debug, thiserror::Error)]

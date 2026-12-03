@@ -208,6 +208,9 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    if !at.is_null() && kind & MEM_RESERVE_PLACEHOLDER != 0 {
+        victory_gpu::title_memory_placeholder(at as usize, size);
+    }
     // Write-combined (the console's 0x400): memory the title's CPU writes
     // and does not read. Committed again without it, it may read there.
     if !at.is_null() {
@@ -696,6 +699,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // A pagefile-backed section of `size` bytes, its pages committed when
     // first mapped or written (`commit`): the title asks for 6.1
     // GiB at once, which a busy host often cannot commit (error 1450).
+    let protection = PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE };
     // SAFETY: plain section creation.
     let handle = unsafe {
         CreateFileMappingW(
@@ -705,7 +709,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
             // touched, and committing a reserved one page by page costs a
             // wineserver request each that scans every range committed so
             // far: commit it whole there.
-            PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+            protection,
             (size as u64 >> 32) as u32,
             size as u32,
             std::ptr::null(),
@@ -726,6 +730,8 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::geometry_xmem_section(handle as usize, size as u64, flags, protection);
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -877,7 +883,12 @@ pub(crate) fn pages_shown(pages: &[usize], offset: usize, len: usize) -> Vec<(us
 /// One view per run of consecutive pages, not one per page: each view
 /// costs a map, a commit and an unmap (which flushes every core's TLB).
 /// False if a page is unknown or the host fails.
-pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+#[cfg(test)]
+fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> bool {
+    write_physical_traced(pages, offset, data, &String::new)
+}
+
+pub(crate) fn write_physical_traced(pages: &[usize], offset: usize, data: &[u8], _context: &dyn Fn() -> String) -> bool {
     let Some(runs) = runs(pages, offset, data.len()) else {
         return false;
     };
@@ -887,16 +898,31 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         if let Some(at) = slice.section.window(slice.index, *n) {
             // SAFETY: committed bytes of the section's view, which `runs`
             // holds; the title's other uses of them race as on the console.
-            unsafe { std::ptr::copy_nonoverlapping(data[done..].as_ptr(), (at + within) as *mut u8, k) };
+            let out = unsafe { std::slice::from_raw_parts_mut((at + within) as *mut u8, k) };
+            copy_physical_run(slice, within, out, &data[done..done + k], _context);
         } else {
             let Some(mut view) = View::map(slice, *n) else {
                 return false;
             };
-            view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
+            copy_physical_run(slice, within, &mut view.bytes()[within..within + k], &data[done..done + k], _context);
         }
         (within, done) = (0, done + k);
     }
     true
+}
+
+fn copy_physical_run(_slice: &Slice, _within: usize, out: &mut [u8], data: &[u8], _context: &dyn Fn() -> String) {
+    #[cfg(feature = "diagnostics")]
+    let clip = victory_gpu::geometry_backing_section(
+        _slice.section.handle as usize, (_slice.index * PAGE + _within) as u64, out.len(),
+    );
+    #[cfg(feature = "diagnostics")]
+    let before = clip.as_ref().and_then(|c| c.sample(out)).map(<[u8]>::to_vec);
+    out.copy_from_slice(data);
+    #[cfg(feature = "diagnostics")]
+    if let Some(c) = clip {
+        c.log("XMem private scatter copy", &_context(), before.as_deref(), c.sample(out), c.sample(data));
+    }
 }
 
 /// Bytes `[offset, offset + len)` of physical pages, writable in place
@@ -906,6 +932,8 @@ pub(crate) struct PageWindow {
     view: Window,
     within: usize,
     len: usize,
+    #[cfg(feature = "diagnostics")]
+    trace_backing: (usize, u64),
 }
 
 enum Window {
@@ -945,7 +973,16 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
         view,
         within: offset % PAGE,
         len,
+        #[cfg(feature = "diagnostics")]
+        trace_backing: (slice.section.handle as usize, (slice.index * PAGE + offset % PAGE) as u64),
     })
+}
+
+#[cfg(feature = "diagnostics")]
+impl PageWindow {
+    pub(crate) fn backing_clip(&self) -> Option<victory_gpu::GeometryBackingClip> {
+        victory_gpu::geometry_backing_section(self.trace_backing.0, self.trace_backing.1, self.len)
+    }
 }
 
 /// The title addresses that show bytes `[offset, offset + len)` of `pages`
@@ -1001,6 +1038,10 @@ pub(crate) fn pages_written(pages: &[usize], offset: usize, len: usize) {
         return;
     }
     for (at, bytes) in shown_at(pages, offset, len) {
+        #[cfg(feature = "diagnostics")]
+        for clip in victory_gpu::geometry_backing_virtual(at, bytes) {
+            clip.log("XMem pages_written notice", &format!("alias={at:#x} request_page_offset={offset:#x}"), None, None, None);
+        }
         if stream_notice() {
             victory_gpu::kernel_will_write(at, bytes);
         } else {
@@ -1531,11 +1572,17 @@ struct Op {
     had: bool,
     /// The placeholder is the page's own (or will be, after the unmapping).
     own: bool,
+    #[cfg(feature = "diagnostics")]
+    previous: Option<(usize, u64)>,
 }
 
 impl Op {
     fn new(at: usize, slice: Option<Slice>) -> Op {
-        Op { at, slice, had: false, own: false }
+        Op {
+            at, slice, had: false, own: false,
+            #[cfg(feature = "diagnostics")]
+            previous: None,
+        }
     }
 
     /// The system calls; whether the host did as asked.
@@ -1549,6 +1596,10 @@ impl Op {
                     MEM_PRESERVE_PLACEHOLDER,
                 )
             });
+            #[cfg(feature = "diagnostics")]
+            if let Some((section, offset)) = self.previous {
+                victory_gpu::geometry_xmem_view("UnmapViewOfFile2", self.at, PAGE, section, offset, gone != 0);
+            }
             if gone == 0 {
                 return false;
             }
@@ -1575,6 +1626,10 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match there {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        op.previous = Some((slice.section.handle as usize, (slice.index * PAGE) as u64));
+                    }
                     shown_mut().forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
@@ -1732,7 +1787,11 @@ mod pool {
             .ops
             .iter()
             .map(|(op, done)| {
-                let op = Op { at: op.at, slice: op.slice.clone(), had: op.had, own: op.own };
+                let op = Op {
+                    at: op.at, slice: op.slice.clone(), had: op.had, own: op.own,
+                    #[cfg(feature = "diagnostics")]
+                    previous: op.previous,
+                };
                 (op, done.load(Ordering::Acquire))
             })
             .collect()
@@ -1776,7 +1835,7 @@ fn split(base: usize, len: usize) {
 fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
     let map_view = || {
         // SAFETY: maps the section over a placeholder; acts only on one.
-        counted(Call::Map, || unsafe {
+        let view = counted(Call::Map, || unsafe {
             MapViewOfFile3(
                 slice.section.handle,
                 GetCurrentProcess(),
@@ -1788,7 +1847,12 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
                 std::ptr::null_mut(),
                 0,
             )
-        })
+        });
+        #[cfg(feature = "diagnostics")]
+        victory_gpu::geometry_xmem_view(
+            "MapViewOfFile3", base, len, slice.section.handle as usize, (slice.index * PAGE) as u64, view.Value as usize == base,
+        );
+        view
     };
     let mut view = if own { map_view() } else { MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() } };
     if view.Value as usize != base {
@@ -1806,7 +1870,9 @@ fn show(base: usize, len: usize, slice: &Slice, own: bool) -> bool {
     }
     if !slice.section.commit_shown(slice.index, base, len) {
         // SAFETY: the view just mapped, back to a placeholder.
-        unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
+        let _gone = unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
+        #[cfg(feature = "diagnostics")]
+        victory_gpu::geometry_xmem_view("UnmapViewOfFile2", base, len, slice.section.handle as usize, (slice.index * PAGE) as u64, _gone != 0);
         return false;
     }
     true
@@ -1914,6 +1980,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         });
+        #[cfg(feature = "diagnostics")]
+        victory_gpu::geometry_xmem_view("UnmapViewOfFile2", at, size, slice.section.handle as usize, (slice.index * PAGE) as u64, gone != 0);
         if gone != 0 && at >= base && at + size <= end {
             physical.holes.insert(at, size);
         }

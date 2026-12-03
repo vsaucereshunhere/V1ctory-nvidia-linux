@@ -1605,7 +1605,18 @@ fn into_destination(
         // SAFETY: the title's destination holds `destination_size` bytes, at
         // least `len`, and nothing else writes it until completion.
         let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
-        let filled = fill(out).map(drop);
+        #[cfg(feature = "diagnostics")]
+        let backing: Vec<_> = victory_gpu::geometry_backing_virtual(request.destination as usize, len)
+            .into_iter().map(|c| {
+                let before = c.sample(out).map(<[u8]>::to_vec);
+                (c, before)
+            }).collect();
+        let filled = fill(out);
+        #[cfg(feature = "diagnostics")]
+        for (clip, before) in backing {
+            clip.log("DirectStorage virtual write", &format!("{} result={filled:?}", backing_request(request)),
+                before.as_deref(), clip.sample(out), None);
+        }
         drop(writing);
         // Again now that the bytes are there: a texture looked at in between
         // was uploaded without them (`xmem::pages_written`).
@@ -1614,7 +1625,7 @@ fn into_destination(
         } else {
             victory_gpu::title_memory_written(request.destination as usize, len, false);
         }
-        return filled;
+        return filled.map(drop);
     }
     let offset = (request.page_offset & 0xffff) as usize;
     let list = request.destination.cast();
@@ -1623,8 +1634,19 @@ fn into_destination(
     // it names others by the time the data is written, they get it as well.
     // (Said aloud: by the title's protocol a submitted request's list stays
     // as it is.)
-    for _ in 0..3 {
-        into_pages(&pages, offset, len, &mut fill)?;
+    for attempt in 0..3 {
+        let context = || {
+            #[cfg(feature = "diagnostics")]
+            {
+                return format!("{} attempt={attempt} first_page={:x?} pages={}", backing_request(request), pages.first(), pages.len());
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let _ = attempt;
+                String::new()
+            }
+        };
+        into_pages(&pages, offset, len, &mut fill, &context)?;
         let now = read_list(list, offset, len);
         if now == pages || !super::xmem::pages_known(&now, offset, len) {
             break;
@@ -1642,19 +1664,43 @@ fn into_destination(
     Ok(())
 }
 
+#[cfg(feature = "diagnostics")]
+fn backing_request(r: &Request) -> String {
+    let source = if r.options & MEMORY_SOURCE != 0 {
+        "memory".to_owned()
+    } else {
+        WALLS_FILES.lock().unwrap_or_else(|e| e.into_inner()).iter()
+            .rev().find(|x| x.0 == r.source as usize).map_or_else(|| "?".to_owned(), |x| x.1.clone())
+    };
+    format!(
+        "request={r:p} options={:#x} destination={:p} destination_size={} page_offset={:#x} source={:p} source_kind={source:?} source_offset={:#x} source_size={} tag={:#x}",
+        r.options, r.destination, r.destination_size, r.page_offset, r.source, r.offset, r.source_size, r.tag,
+    )
+}
+
 /// Runs `fill` on `len` bytes of `pages`, from `offset` into the first.
 fn into_pages(
     pages: &[usize],
     offset: usize,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
+    context: &dyn Fn() -> String,
 ) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        let filled = fill(window.bytes()).map(drop);
+        #[cfg(feature = "diagnostics")]
+        let clip = window.backing_clip();
+        #[cfg(feature = "diagnostics")]
+        let before = clip.as_ref().and_then(|c| c.sample(window.bytes())).map(<[u8]>::to_vec);
+        let filled = fill(window.bytes());
+        #[cfg(feature = "diagnostics")]
+        if let Some(c) = clip {
+            c.log("DirectStorage XMem private window", &format!("{} result={filled:?}", context()),
+                before.as_deref(), c.sample(window.bytes()), None);
+        }
         super::xmem::pages_written(pages, offset, len);
-        return filled;
+        return filled.map(drop);
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
@@ -1666,12 +1712,12 @@ fn into_pages(
     let retries = *RETRIES.get_or_init(|| {
         std::env::var("VICTORY_DSTORAGE_RETRIES").ok().and_then(|v| v.parse().ok()).unwrap_or(12)
     });
-    let mut written = super::xmem::write_physical(pages, offset, &data[..n]);
+    let mut written = super::xmem::write_physical_traced(pages, offset, &data[..n], context);
     let mut tries = 0;
     while !written && tries < retries {
         std::thread::sleep(std::time::Duration::from_millis((2u64 << tries.min(6)).min(128)));
         tries += 1;
-        written = super::xmem::write_physical(pages, offset, &data[..n]);
+        written = super::xmem::write_physical_traced(pages, offset, &data[..n], context);
     }
     if written {
         super::xmem::pages_written(pages, offset, n);

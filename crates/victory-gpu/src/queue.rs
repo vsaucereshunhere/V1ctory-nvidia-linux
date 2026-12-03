@@ -1053,6 +1053,8 @@ extern "system" fn present(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
     crate::timeline::presented();
+    #[cfg(feature = "diagnostics")]
+    crate::geometry_probe::suppress::present();
     crate::faultbook::frame();
     crate::ab::presented(|switch, was, will| {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {

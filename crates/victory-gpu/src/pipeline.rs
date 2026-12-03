@@ -70,6 +70,8 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    #[cfg(all(windows, feature = "diagnostics"))]
+    geometry_candidate: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for Shader {
@@ -181,6 +183,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(all(windows, feature = "diagnostics"))]
+                geometry_candidate: OnceLock::new(),
             })
         })
         .clone()
@@ -206,6 +210,21 @@ pub(crate) struct Translated {
 
 #[cfg(windows)]
 impl Shader {
+    /// Character-related program names embedded in the console container.
+    /// This is a diagnostic filter, not an exhaustive list of character shaders.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn geometry_candidate(&self) -> bool {
+        *self.geometry_candidate.get_or_init(|| {
+            let names: &[&[u8]] = if self.stage == "compute" {
+                &[b"Skinning", b"BlendShape", b"Blendshape"]
+            } else {
+                &[b"PedTransform", b"DeferredPed", b"PedShadow", b"ShadowPed", b"PedDepth", b"DepthPed"]
+            };
+            self.hash == "005fe88ec1bdc0c7"
+                || names.iter().any(|name| self.container.windows(name.len()).any(|w| w == *name))
+        })
+    }
+
     /// The translation, made on first use; a shader that does not
     /// translate is logged once.
     pub(crate) fn translated(&self) -> Option<&Translated> {

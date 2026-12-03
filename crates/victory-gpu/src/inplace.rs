@@ -285,6 +285,8 @@ struct Views {
     pages_twice: usize,
     /// Sections by handle: bytes, and whether made committed.
     sections: Vec<(usize, u64, bool)>,
+    #[cfg(feature = "diagnostics")]
+    section_generation: BTreeMap<usize, u64>,
     /// Our own view of a whole section, by its handle (0: the host gave
     /// none), made when first asked for ([`beside`]) and kept.
     whole: Vec<(usize, usize)>,
@@ -297,6 +299,8 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     pages: BTreeMap::new(),
     pages_twice: 0,
     sections: Vec::new(),
+    #[cfg(feature = "diagnostics")]
+    section_generation: BTreeMap::new(),
     whole: Vec::new(),
 });
 
@@ -312,6 +316,11 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let mut v = views_mut();
+    #[cfg(feature = "diagnostics")]
+    {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        v.section_generation.insert(section, NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    }
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
@@ -324,6 +333,8 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        #[cfg(feature = "diagnostics")]
+        v.section_generation.remove(&section);
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -558,6 +569,98 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn writer_section_generation(section: usize, bytes: Option<u64>) -> Option<u64> {
+    let v = views();
+    if let Some(size) = bytes && !v.sections.iter().any(|s| (s.0, s.1) == (section, size)) {
+        return None;
+    }
+    v.section_generation.get(&section).copied()
+}
+
+/// Section, generation, section offset, and virtual interval for every
+/// portion of an operation through a known view of this allocation size.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn writer_backing_ranges(from: usize, len: usize, section_bytes: u64) -> Vec<(usize, u64, u64, usize, usize)> {
+    let v = views();
+    let end = from.saturating_add(len);
+    if from >= end {
+        return Vec::new();
+    }
+    let first = v.views.range(..=from).next_back().filter(|(a, view)| **a + view.0 > from);
+    first.into_iter().chain(v.views.range((std::ops::Bound::Excluded(from), std::ops::Bound::Excluded(end))))
+        .filter_map(|(&base, &(n, section, offset))| {
+            let id = *v.section_generation.get(&section)?;
+            if !v.sections.iter().any(|s| (s.0, s.1) == (section, section_bytes)) {
+                return None;
+            }
+            let a = from.max(base);
+            let b = end.min(base + n);
+            (a < b).then_some((section, id, offset + (a - base) as u64, a, b - a))
+        }).collect()
+}
+
+/// A nonblocking identity lookup for the diagnostic write-fault handler.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn writer_mapping_point(at: usize) -> Option<(usize, u64)> {
+    let v = VIEWS.try_read().ok()?;
+    match cover_in(&v.views, at, 1) {
+        Cover::Run(section, offset) => Some((section, offset)),
+        _ => None,
+    }
+}
+
+/// Other title addresses that currently cover precisely the same bytes.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn writer_mapping(at: usize, len: usize) -> (Option<(usize, u64)>, Vec<usize>) {
+    let v = views();
+    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else { return (None, Vec::new()) };
+    let within = offset % K64 as u64;
+    let siblings = v.pages.get(&(section, offset - within)).into_iter().flatten()
+        .map(|&a| a + within as usize)
+        .filter(|&a| a != at && cover_in(&v.views, a, len) == Cover::Run(section, offset))
+        .collect();
+    (Some((section, offset)), siblings)
+}
+
+/// Find where the backing page at this section offset appears inside the bank.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn writer_bank_pages(from: usize, to: usize, offset: u64) -> Vec<usize> {
+    let v = views();
+    v.sections.iter().flat_map(|&(section, _, _)| v.pages.get(&(section, offset)).into_iter().flatten())
+        .copied().filter(|&va| va >= from && va.saturating_add(K64) <= to).collect()
+}
+
+/// Metadata for a single backing run and every currently matching view.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn writer_section(at: usize, len: usize) {
+    let v = views();
+    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else { return };
+    let section_record = v.sections.iter().find(|s| s.0 == section).copied();
+    let within = offset % K64 as u64;
+    let entries: Vec<_> = v.pages.get(&(section, offset - within)).into_iter().flatten().filter_map(|&p| {
+        let alias = p + within as usize;
+        if cover_in(&v.views, alias, len) != Cover::Run(section, offset) {
+            return None;
+        }
+        let (&base, &(view_bytes, _, view_offset)) = v.views.range(..=alias).next_back()?;
+        Some((alias, base, view_bytes, view_offset))
+    }).collect();
+    drop(v);
+    tracing::info!(
+        section = format_args!("{section:#x}"), offset = format_args!("{offset:#x}"),
+        section_bytes = ?section_record.map(|s| s.1), committed = ?section_record.map(|s| s.2),
+        "geometry transition section metadata"
+    );
+    for (alias, base, view_bytes, view_offset) in entries {
+        tracing::info!(
+            section = format_args!("{section:#x}"), alias = format_args!("{alias:#x}"),
+            base = format_args!("{base:#x}"), view_bytes, view_offset = format_args!("{view_offset:#x}"),
+            "geometry transition title view"
+        );
+    }
 }
 
 /// The whole stretch of views around `[at, at + len)` that follow one

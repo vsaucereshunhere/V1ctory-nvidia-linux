@@ -5,6 +5,8 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
+#[cfg(feature = "diagnostics")]
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -2470,6 +2472,8 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    #[cfg(feature = "diagnostics")]
+    alias_compares: Vec<torn::AliasCompare>,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -2504,6 +2508,73 @@ enum Step {
     Placed(place::Placed),
 }
 
+#[cfg(feature = "diagnostics")]
+struct AliasWriter {
+    ordinal: usize,
+    shader: Box<str>,
+    pipeline: Box<str>,
+    compute: bool,
+    part: crate::geometry_probe::backing::Focus,
+    from: u64,
+    bytes: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct LiveUavs {
+    views: HashMap<(u64, u64), (Option<u64>, Vec<crate::geometry_probe::backing::Focus>)>,
+    bindings: Vec<LiveUav>,
+}
+
+#[cfg(feature = "diagnostics")]
+struct LiveUav {
+    next_probe: usize,
+    shader: Box<str>,
+    compute: bool,
+    view: (u64, u64),
+}
+
+#[cfg(feature = "diagnostics")]
+impl LiveUavs {
+    fn log(&self, submission: u64, sent_as: u64, list: u64, order: usize) {
+        use crate::geometry_probe::{backing, live};
+        let mut clips = HashMap::new();
+        let mut seen = std::collections::HashSet::new();
+        let (mut logged, mut dropped) = (0, 0);
+        for (i, w) in self.bindings.iter().enumerate() {
+            let (view, view_bytes) = w.view;
+            let (copy, parts) = &self.views[&w.view];
+            let hits = clips.entry(w.view).or_insert_with(|| {
+                parts.iter().copied().flat_map(live::intersect).map(|f| {
+                    let mapping_same = backing::mapped(f.from, f.bytes).contains(&f);
+                    (f, mapping_same)
+                }).collect::<Vec<_>>()
+            });
+            // A repeated binding in the same interval between snapshots
+            // is the same candidate, not extra evidence of a store.
+            if hits.is_empty() || !seen.insert((w.next_probe, &*w.shader, w.view)) {
+                continue;
+            }
+            for &(f, mapping_same) in hits.iter() {
+                if logged == 4096 {
+                    dropped += 1;
+                    continue;
+                }
+                logged += 1;
+                tracing::info!(
+                    submission, sent_as, list, order, ordinal = i + 1, next_probe = w.next_probe,
+                    shader = %w.shader, compute = w.compute, ?copy, section = f.section, generation = f.generation,
+                    offset = f.offset, from = f.from, bytes = f.bytes, view, view_bytes, mapping_same,
+                    "geometry live UAV candidate"
+                );
+            }
+        }
+        if dropped != 0 {
+            tracing::info!(submission, list, dropped, "geometry alias UAV candidate limit");
+        }
+    }
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
@@ -2511,6 +2582,19 @@ enum Step {
 struct Deferred {
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Title-side job metadata to observe after the normal prepare steps.
+    #[cfg(feature = "diagnostics")]
+    geometry_jobs: Vec<crate::draw::GeometryJob>,
+    #[cfg(feature = "diagnostics")]
+    geometry_probe: Option<crate::geometry_probe::Batch>,
+    #[cfg(feature = "diagnostics")]
+    geometry_writers: usize,
+    #[cfg(feature = "diagnostics")]
+    alias_writers: Vec<AliasWriter>,
+    #[cfg(feature = "diagnostics")]
+    live_uavs: LiveUavs,
+    #[cfg(feature = "diagnostics")]
+    alias_skin: Vec<crate::geometry_probe::order::SkinSubmit>,
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
@@ -3410,7 +3494,26 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
         // title's ring of constants come here too, which were waited for
         // before: hundreds of short runs each, at about 1.5 us a run.
         let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
-        spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+        #[cfg(feature = "diagnostics")]
+        let geometry = crate::geometry_probe::writes::settle_watch();
+        spans.retain(|(shadow, from, to)| {
+            #[cfg(feature = "diagnostics")]
+            if geometry.as_ref().is_some_and(|watch| watch.matches(Some(shadow.id()), *from as u64, (*to - *from) as u64)) {
+                // Use the ordinary stale-range wait when these banks are
+                // busy, then let the normal refresh preserve title writes.
+                // No upload is skipped, and other copies still merge.
+                let stale = shadow.stale_under_writes(*from, *to - *from);
+                if stale {
+                    tracing::info!(
+                        submission = STARTED.load(Ordering::Relaxed), frame = crate::frame::current(),
+                        copy = shadow.id(), from = format_args!("{from:#x}"), bytes = *to - *from,
+                        "geometry bank settle requested"
+                    );
+                }
+                return stale;
+            }
+            shadow.merge_under_writes(*from, *to - *from, &mut runs_left)
+        });
         return spans;
     }
     spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
@@ -4199,6 +4302,10 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    if let Some(batch) = &list.deferred().geometry_probe {
+        batch.land(list.epoch());
+    }
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -4606,6 +4713,7 @@ impl Host {
         flown: bool,
         defer: bool,
         send: &mut Option<CardSend>,
+        _submission: u64,
     ) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
@@ -4659,11 +4767,17 @@ impl Host {
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
+        #[cfg(feature = "diagnostics")]
+        if crate::geometry_probe::values::enabled() && let Some(own) = &own {
+            own.geometry_values(&dirty, _submission, sent_as);
+        }
         taking.end();
         // (Without the submission's own memory the CPU sides are read: not then.)
         let defer = defer && (own.is_some() || dirty.iter().all(|d| d.1.is_empty()));
         let mut deferred: Option<ID3D12CommandList> = None;
         if !dirty.is_empty() {
+            #[cfg(feature = "diagnostics")]
+            let geometry = crate::geometry_probe::writes::Watch::current();
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -4697,6 +4811,36 @@ impl Host {
                         if own.is_none() {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                            }
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        if let Some(watch) = &geometry {
+                            watch.uploads(_submission, sent_as, shadow.id(), shadow.span().0, ranges);
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        if crate::geometry_probe::suppress::active() {
+                            crate::geometry_probe::suppress::uploaded(shadow.id(), shadow.span().0 as usize, ranges, sent_as);
+                        }
+                        #[cfg(feature = "diagnostics")]
+                        if crate::geometry_probe::backing::order_active() && !ranges.is_empty() {
+                            let (base, bytes) = shadow.span();
+                            for f in crate::geometry_probe::backing::focus(base as usize, bytes as usize) {
+                                let lo = f.from - base as usize;
+                                let hi = lo + f.bytes;
+                                let written: usize = ranges.iter().filter_map(|&(a, b)| {
+                                    let start = a.max(lo);
+                                    let end = b.min(hi);
+                                    (start < end).then(|| end - start)
+                                }).sum();
+                                if written != 0 {
+                                    crate::geometry_probe::order::uploaded(f, shadow.id(), sent_as);
+                                    tracing::info!(
+                                        submission = _submission, sent_as, copy = shadow.id(),
+                                        section = format_args!("{:#x}", f.section), generation = f.generation,
+                                        offset = format_args!("{:#x}", f.offset), focus_va = format_args!("{:#x}", f.from),
+                                        focus_bytes = f.bytes, written, "geometry alias upload"
+                                    );
+                                }
                             }
                         }
                         let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
@@ -4800,6 +4944,8 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            #[cfg(feature = "diagnostics")]
+            alias_compares: Vec::new(),
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
@@ -4856,6 +5002,10 @@ impl Host {
         CARD_PASSES[3].fetch_add(plan.ranges.iter().filter(|r| r.compared).count() as u64, Ordering::Relaxed);
         CARD_PASSES[4].fetch_add(plan.ranges.iter().filter(|r| r.compared).map(|r| u64::from(r.span.pieces)).sum(), Ordering::Relaxed);
         let (compare_runs, at) = compact_card_compares(&mut plan.ranges, first_result);
+        #[cfg(feature = "diagnostics")]
+        if crate::geometry_probe::backing::order_active() || crate::geometry_probe::live::active() || crate::geometry_probe::suppress::active() {
+            plan.alias_compares = torn::alias_compares(&plan.ranges, _submission, sent_as);
+        }
         CARD_PASSES[5].fetch_add(compare_runs.iter().map(|r| u64::from(r.span.pieces)).sum(), Ordering::Relaxed);
         work.taken = at;
         if plan.ranges.iter().any(|r| r.compared) {
@@ -5015,6 +5165,10 @@ impl Host {
         // have run, and their dwords are given to no other plan before these
         // are done with (`card_done`).
         let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
+        #[cfg(feature = "diagnostics")]
+        if crate::geometry_probe::backing::order_active() || crate::geometry_probe::live::active() {
+            torn::alias_results(plans, differs.unwrap_or_default());
+        }
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
@@ -5172,6 +5326,18 @@ impl Host {
             Ok(after) => after,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
         };
+        #[cfg(feature = "diagnostics")]
+        if check.is_none() && let Some(differs) = differs {
+            // SAFETY: the fetch has completed, and the data is not reused
+            // until this call returns. `pieces` describes this fetch.
+            unsafe { torn::geometry_fetch(plans, differs, &pieces, data, after, copy_queue.is_some()) };
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::geometry_probe::backing::order_active() || crate::geometry_probe::live::active() || crate::geometry_probe::suppress::active() {
+            // SAFETY: fetch fence complete; pieces use the offsets of the
+            // actual buffer, including any adjusted by the existing check.
+            unsafe { torn::alias_fetch(plans, differs.unwrap_or_default(), &pieces, data, after, copy_queue.is_some()) };
+        }
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
@@ -5960,6 +6126,8 @@ impl Host {
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        #[cfg(feature = "diagnostics")]
+        crate::geometry_probe::writer::prepare();
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -6035,7 +6203,13 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        #[cfg(feature = "diagnostics")]
+        let geometry = crate::geometry_probe::writes::Watch::current();
         for list in runs {
+            #[cfg(feature = "diagnostics")]
+            if let Some(watch) = &geometry {
+                list.geometry_steps(watch, this_submission, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            }
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
@@ -6047,6 +6221,15 @@ impl Host {
         stage.next("submit: the last refreshes");
         batch.flush();
         crate::watch::ask_once_end();
+        #[cfg(feature = "diagnostics")]
+        if crate::draw::GeometryJob::focused() && crate::draw::GeometryJob::armed() {
+            for list in runs {
+                let epoch = list.epoch();
+                for job in &list.deferred().geometry_jobs {
+                    job.observe(epoch);
+                }
+            }
+        }
         #[cfg(feature = "diagnostics")]
         split.part(2);
         stage.next("submit: snapshots");
@@ -6075,12 +6258,18 @@ impl Host {
         // What shaders may write through views they pick: last, so that no
         // refresh of this submission leaves it alone.
         let picked = crate::picked::declare(runs);
+        #[cfg(feature = "diagnostics")]
+        if let Some(watch) = &geometry {
+            for (shadow, address, len) in &picked.written {
+                watch.range("picked-uav", (this_submission, 0, 0), Some(shadow.id()), *address as u64, *len as u64, None);
+            }
+        }
         for (shadow, at, len) in &picked.written {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
         let mut card_send: Option<CardSend> = None;
-        let card = self.card_before(&declared, &picked, flown, late && card_one_execute(), &mut card_send);
+        let card = self.card_before(&declared, &picked, flown, late && card_one_execute(), &mut card_send, this_submission);
         // The send to copies in the card's memory goes first, in the
         // submission's own call ([`card_one_execute`]).
         if let Some(send) = &card_send {
@@ -6119,6 +6308,45 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
+        #[cfg(feature = "diagnostics")]
+        if crate::geometry_probe::enabled() {
+            for (order, list) in runs.iter().enumerate() {
+                let deferred = list.deferred();
+                if let Some(batch) = &deferred.geometry_probe {
+                    batch.note_sent(list.epoch(), this_submission);
+                }
+                if geometry.is_some() && (deferred.geometry_writers != 0 || deferred.geometry_probe.is_some()) {
+                    tracing::info!(submission = this_submission, list = list.epoch(), order, "geometry bank list order");
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if crate::geometry_probe::backing::order_active() || crate::geometry_probe::live::active() {
+            for (order, list) in runs.iter().enumerate() {
+                let deferred = list.deferred();
+                if crate::geometry_probe::live::active() {
+                    deferred.live_uavs.log(this_submission, card.as_ref().map_or(0, |c| c.sent_as), list.epoch(), order);
+                }
+                for w in &deferred.alias_writers {
+                    tracing::info!(
+                        submission = this_submission, sent_as = ?card.as_ref().map(|c| c.sent_as),
+                        list = list.epoch(), order, ordinal = w.ordinal, shader = %w.shader, pipeline = %w.pipeline, compute = w.compute,
+                        section = format_args!("{:#x}", w.part.section), generation = w.part.generation,
+                        offset = format_args!("{:#x}", w.part.offset), focus_va = format_args!("{:#x}", w.part.from), focus_bytes = w.part.bytes,
+                        view = format_args!("{:#x}", w.from), view_bytes = w.bytes, "geometry alias submitted UAV candidate"
+                    );
+                }
+            }
+            if crate::geometry_probe::live::active() {
+                for (shadow, from, bytes) in &picked.written {
+                    for f in crate::geometry_probe::backing::live_focus(*from, *bytes) {
+                        tracing::info!(submission = this_submission, sent_as = card.as_ref().map_or(0, |c| c.sent_as),
+                            copy = shadow.id(), section = f.section, generation = f.generation, offset = f.offset,
+                            from = f.from, bytes = f.bytes, "geometry live picked UAV candidate");
+                    }
+                }
+            }
+        }
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -6146,6 +6374,16 @@ impl Host {
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
+            }
+            #[cfg(feature = "diagnostics")]
+            if (crate::geometry_probe::order::submit_mode() && crate::geometry_probe::backing::order_active()
+                || crate::geometry_probe::suppress::active())
+                && let Some(card) = &card
+                && card.sent_as != 0
+            {
+                for list in runs {
+                    list.observe_alias_skin(this_submission, card.sent_as, |i| own.as_ref().is_some_and(|o| o.takes(list, i)));
+                }
             }
             #[cfg(feature = "diagnostics")]
             split.part(5);
@@ -6691,6 +6929,10 @@ impl HostList {
         }
         self.batches_common();
         self.card_budget_out();
+        #[cfg(feature = "diagnostics")]
+        if let Some(batch) = &self.deferred().geometry_probe {
+            batch.finish(self);
+        }
         self.take_coming();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -7689,6 +7931,133 @@ impl HostList {
         self.deferred().copies.push(Step::Host(Box::new(work), (0, 0)));
     }
 
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_geometry_job(&self, job: crate::draw::GeometryJob) {
+        // A long-lived list can span several game frames.
+        let mut deferred = self.deferred();
+        if deferred.geometry_jobs.len() < 768 {
+            deferred.geometry_jobs.push(job);
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn record_geometry_probe(
+        &self,
+        input: (u64, u32),
+        banks: [(u64, u32); 2],
+        sample: crate::geometry_probe::Sample,
+    ) -> bool {
+        let mut deferred = self.deferred();
+        if deferred.geometry_probe.is_none() {
+            deferred.geometry_probe = crate::geometry_probe::Batch::new();
+        }
+        deferred.geometry_probe.as_mut().is_some_and(|batch| batch.record(self, input, banks, sample))
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn geometry_steps(
+        &self,
+        watch: &crate::geometry_probe::writes::Watch,
+        submission: u64,
+        taken: impl Fn(usize) -> bool,
+    ) {
+        let list = self.epoch();
+        for (step, op) in self.deferred().copies.iter().enumerate() {
+            let (kind, copy, dst, len, src) = match op {
+                Step::Copy(dst, src, len) => (
+                    if taken(step) { "card-step-copy" } else { "title-copy" }, None, *dst, *len, Some(*src),
+                ),
+                Step::Placed(p) => ("placed-copy", Some(p.shadow.id()), p.dst, p.len, Some(p.src)),
+                Step::GpuWrite(copy, at, len) => ("declared-uav", Some(copy.id()), *at, *len, None),
+                _ => continue,
+            };
+            watch.range(kind, (submission, list, step), copy, dst as u64, len as u64, src.map(|a| a as u64));
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_geometry_writer(&self, shader: &str, from: u64, bytes: u64) {
+        let mut deferred = self.deferred();
+        deferred.geometry_writers += 1;
+        let writer = deferred.geometry_writers;
+        let next_probe = deferred.geometry_probe.as_ref().map_or(0, |batch| batch.next_index());
+        drop(deferred);
+        let list = self.epoch();
+        if writer <= 256 {
+            tracing::info!(list, writer, next_probe, shader, from = format_args!("{from:#x}"), bytes, "geometry bank UAV candidate");
+        } else if writer == 257 {
+            tracing::info!(list, "geometry bank UAV candidate cap");
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_alias_writer(
+        &self, shader: &str, pipeline: &str, compute: bool, part: crate::geometry_probe::backing::Focus, from: u64, bytes: u64,
+    ) {
+        // The list epoch can change on every texture/refresh transition.
+        // Keep this on the list itself and stamp it only at submission.
+        let mut deferred = self.deferred();
+        let ordinal = deferred.alias_writers.len() + 1;
+        if ordinal <= 256 {
+            deferred.alias_writers.push(AliasWriter {
+                ordinal, shader: shader.into(), pipeline: pipeline.into(), compute, part, from, bytes,
+            });
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_live_uav(&self, shader: &str, compute: bool, from: u64, bytes: u64) {
+        let mut deferred = self.deferred();
+        let next_probe = deferred.geometry_probe.as_ref().map_or(0, |batch| batch.next_index());
+        let view = (from, bytes);
+        let (_, parts) = deferred.live_uavs.views.entry(view).or_insert_with(|| {
+            let parts = crate::geometry_probe::backing::mapped(from as usize, bytes as usize);
+            let copy = parts.first().and_then(|p| crate::shadow::peek(p.from as u64, p.bytes as u64)).map(|c| c.id());
+            (copy, parts)
+        });
+        if !parts.is_empty() {
+            deferred.live_uavs.bindings.push(LiveUav { next_probe, shader: shader.into(), compute, view });
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn note_alias_skin(&self, job: crate::geometry_probe::order::SkinSubmit) {
+        self.deferred().alias_skin.push(job);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn observe_alias_skin(&self, submission: u64, order: u64, on_gpu: impl Fn(usize) -> bool) {
+        let deferred = self.deferred();
+        if deferred.alias_skin.is_empty() {
+            return;
+        }
+        // This is the actual scratch memory used by the bound CBV, after
+        // the ordinary fill. Card-filled and multiply-matched slots are
+        // not evidence about what the submitted shader reads.
+        let slots: std::collections::HashMap<_, _> = {
+            let mut slots = std::collections::HashMap::new();
+            for (i, op) in deferred.copies.iter().enumerate() {
+                let &Step::Fill(dst, src, len, Some(card_steps::FillTo::Slot(heap, index))) = op else { continue };
+                let fill = (len >= 0x3c && !on_gpu(i)).then_some((dst, src));
+                slots.entry((heap, index)).and_modify(|slot| *slot = None).or_insert(fill);
+            }
+            slots
+        };
+        let mut decoded = 0;
+        for job in &deferred.alias_skin {
+            let Some(Some((dst, src))) = slots.get(&job.cbv_slot) else { continue };
+            if *src != job.cbv_src {
+                continue;
+            }
+            let mut bytes = [0; 8];
+            if read_into((dst + 0x34) as *const u8, &mut bytes) {
+                decoded += 1;
+                job.submitted(&bytes, order, submission, self.epoch());
+            }
+        }
+        crate::geometry_probe::order::observed_slots(deferred.alias_skin.len(), decoded);
+    }
+
     /// As [`HostList::defer_host`], for work that reads `len` bytes of title
     /// memory at `from`.
     pub(crate) fn defer_host_read(&self, from: usize, len: usize, work: impl Fn() + Send + 'static) {
@@ -7754,6 +8123,8 @@ impl HostList {
                     if crate::descriptor::in_shader_heap(dst, len) {
                         crate::port_journal::prep_wrote();
                     }
+                    #[cfg(feature = "diagnostics")]
+                    crate::geometry_probe::writer::copy(dst, src, len, "deferred title buffer copy");
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
@@ -7940,6 +8311,12 @@ static SPLIT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::A
 #[cfg(feature = "diagnostics")]
 static FLUSHES: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the last frame-rate line, for the known-nothing checks on the wide
+/// threads ([`Batch::flush_all`]): nanoseconds summed over threads, checks,
+/// and those that found the range unchanged.
+#[cfg(feature = "diagnostics")]
+static NOTHING: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
 /// Counts into [`SPLIT`].
 #[cfg(feature = "diagnostics")]
 struct Split(std::cell::Cell<std::time::Instant>);
@@ -7973,6 +8350,31 @@ fn split_line(frames: f64) {
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
+    let nothing: Vec<f64> = NOTHING.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "known-nothing checks per frame on the wide threads: {:.0} checked, {:.0} found unchanged, {:.2} ms summed over threads ({:.0} ns each)",
+        nothing[1],
+        nothing[2],
+        nothing[0] / 1e6,
+        if nothing[1] > 0.0 { nothing[0] / nothing[1] } else { 0.0 },
+    );
+    let known: Vec<f64> = crate::watch::KNOWN.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "known-nothing split per frame (H7a): found unchanged {:.0} calls {:.3} ms, found changed {:.0} calls {:.3} ms; in watch::nothing_new the journal lock {:.3} ms, the notes walk {:.3} ms, {:.0} journal reads",
+        nothing[2],
+        nothing[3] / 1e6,
+        nothing[1] - nothing[2],
+        nothing[4] / 1e6,
+        known[0] / 1e6,
+        known[1] / 1e6,
+        known[2],
+    );
+    let share: Vec<f64> = crate::resource::SHARE.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "alias share per frame (VICTORY_ALIAS_SHARE): castable creates {:.1} (refused {:.1}), shares made {:.1} (refused {:.1}), alias copies skipped {:.1}, castable views accepted {:.1}",
+        share[0], share[1], share[2], share[3], share[4], share[5],
+    );
+    tracing::info!("refresh by size per frame (H8a):{}", crate::shadow::refresh_line(frames));
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
          writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on \
@@ -8827,7 +9229,14 @@ impl Batch {
         }
         #[cfg(feature = "diagnostics")]
         let (began, all) = (std::time::Instant::now(), self.refreshes.len());
-        let _flush = crate::timeline::span("refreshes of copies");
+        // Count the ranges before the unchanged ones are filtered out.
+        let _flush = crate::timeline::span(match self.refreshes.len() {
+            1 => "refresh batch: 1 range",
+            2..=3 => "refresh batch: 2-3 ranges",
+            4..=32 => "refresh batch: 4-32 ranges",
+            33..=256 => "refresh batch: 33-256 ranges",
+            _ => "refresh batch: 257+ ranges",
+        });
         self.flush_all();
         #[cfg(feature = "diagnostics")]
         {
@@ -8847,6 +9256,7 @@ impl Batch {
         // Renderer port #6: looked at on the threads beside, below.
         let beside = light && crate::watch::port_guard_plan() && wide_refresh() && self.refreshes.len() >= 4;
         if light && self.refreshes.len() <= FEW && !beside {
+            let _filter = crate::timeline::span("refresh batch: filter unchanged ranges");
             let started = std::time::Instant::now();
             #[cfg(feature = "diagnostics")]
             let all = self.refreshes.len();
@@ -8859,6 +9269,7 @@ impl Batch {
         // not one per copy.
         let ahead = self.refreshes.len() > 1;
         if ahead {
+            let _ask = crate::timeline::span("refresh batch: coalesced write-watch");
             let started = std::time::Instant::now();
             let ranges: Vec<(usize, usize)> = self
                 .refreshes
@@ -8870,6 +9281,7 @@ impl Batch {
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         if wide_refresh() && self.refreshes.len() >= 4 {
+            let _wide = crate::timeline::span("refresh batch: wide pass");
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
@@ -8882,7 +9294,19 @@ impl Batch {
                 let refreshes = std::mem::take(&mut self.refreshes);
                 crate::shadow::wide_each(refreshes.len(), move |i| {
                     let (shadow, from, to) = &refreshes[i];
-                    if (refreshes.len() > FEW || beside) && shadow.nothing_new(*from, *to - *from) {
+                    let check = refreshes.len() > FEW || beside;
+                    #[cfg(feature = "diagnostics")]
+                    let began = std::time::Instant::now();
+                    let same = check && shadow.nothing_new(*from, *to - *from);
+                    #[cfg(feature = "diagnostics")]
+                    if check {
+                        let ns = began.elapsed().as_nanos() as u64;
+                        NOTHING[0].fetch_add(ns, Ordering::Relaxed);
+                        NOTHING[1].fetch_add(1, Ordering::Relaxed);
+                        NOTHING[2].fetch_add(u64::from(same), Ordering::Relaxed);
+                        NOTHING[if same { 3 } else { 4 }].fetch_add(ns, Ordering::Relaxed);
+                    }
+                    if same {
                         #[cfg(feature = "diagnostics")]
                         FLUSHES[2].fetch_add(1, Ordering::Relaxed);
                         return;
@@ -8919,7 +9343,19 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
+#[track_caller]
 pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+    #[cfg(feature = "diagnostics")]
+    if title_dst && crate::geometry_probe::backing::active() {
+        let backing = crate::geometry_probe::backing::Observation::before(dst as usize, dst as usize, len);
+        copy_mapped_inner(dst, src, len, title_dst);
+        backing.finish("HLE mapped title copy", || format!("caller={}", std::panic::Location::caller()), Some(src as usize));
+        return;
+    }
+    copy_mapped_inner(dst, src, len, title_dst);
+}
+
+fn copy_mapped_inner(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
@@ -9312,6 +9748,73 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
         9..=14 => DXGI_FORMAT_R16G16B16A16_FLOAT,
         _ => return None,
     })
+}
+
+/// Draw a small ID on the swap-chain copy, not in the game's render targets.
+/// Each present list holds its own upload until the GPU is done with it.
+#[cfg(feature = "diagnostics")]
+fn geometry_frame_mark(
+    list: &HostList,
+    back: &ID3D12Resource,
+    (width, height): (u32, u32),
+    format: DXGI_FORMAT,
+    frame: u64,
+) -> Option<()> {
+    let colours = panel::colours(format)?;
+    let token = crate::frame::current();
+    let (after, through) = crate::geometry_probe::present_span();
+    let text = format!("P{frame} T{token} S{through}");
+    let w = 4 + text.len() as u32 * 12;
+    const H: u32 = 18;
+    const EDGE: u32 = 16;
+    if width < w + EDGE || height < H + EDGE {
+        return None;
+    }
+    let pixel = colours[0].len();
+    let pitch = (w as usize * pixel).next_multiple_of(256);
+    let bytes = pitch * H as usize;
+    let (upload, at, data) = list.scratch_at((bytes + 256) as u64)?;
+    // Scratch starts on 256 bytes; texture footprints require 512 bytes.
+    let offset = at.next_multiple_of(512);
+    // SAFETY: the alignment padding and full footprint fit in this list's
+    // writable scratch, which is not shared with other live presents.
+    let dst = unsafe { std::slice::from_raw_parts_mut(data.add((offset - at) as usize), bytes) };
+    for y in 0..H as usize {
+        for x in 0..w as usize {
+            let lit = x.checked_sub(2).zip(y.checked_sub(2)).is_some_and(|(x, y)| {
+                let (a, b) = (x % 12 / 2, y / 2);
+                a < 5 && b < 7 && text.as_bytes().get(x / 12).is_some_and(|&c| {
+                    panel::glyph(c)[b] & (1 << (4 - a)) != 0
+                })
+            });
+            let i = y * pitch + x * pixel;
+            dst[i..i + pixel].copy_from_slice(colours[usize::from(lit)]);
+        }
+    }
+    let from = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: the copy locations borrow live resources through this call.
+        pResource: unsafe { std::mem::transmute_copy(&upload) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: format, Width: w, Height: H, Depth: 1, RowPitch: pitch as u32,
+                },
+            },
+        },
+    };
+    let to = D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: same as above.
+        pResource: unsafe { std::mem::transmute_copy(back) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+    };
+    // SAFETY: open present list; destination is in COPY_DEST and the
+    // rectangle and upload footprint lie within their resources.
+    unsafe { list.list.CopyTextureRegion(&to, width - w - EDGE, EDGE, 0, &from, None) };
+    tracing::info!(present = frame, token, after, through, "geometry GPU probe present mark");
+    Some(())
 }
 
 const BUFFERS: u32 = 2;
@@ -9898,6 +10401,10 @@ impl Host {
             };
             #[cfg(feature = "diagnostics")]
             p.panel.draw(self, copy, &back, (width, height), format);
+            #[cfg(feature = "diagnostics")]
+            if crate::geometry_probe::enabled() && crate::draw::GeometryJob::armed() {
+                geometry_frame_mark(copy, &back, (width, height), format, frame);
+            }
             #[cfg(not(feature = "diagnostics"))]
             let _ = frame;
             if composed {

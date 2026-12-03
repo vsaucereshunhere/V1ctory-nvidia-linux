@@ -23,6 +23,12 @@ export WINEDLLOVERRIDES="d3d12,d3d12core,dxgi,d3dcompiler_47=n"
 # DXVK reports NVIDIA cards as AMD by default; the runtime then takes AMD-only
 # paths (2^20 indirect dispatch groups) that NVIDIA cannot run.
 export DXVK_CONFIG="${DXVK_CONFIG:-dxgi.hideNvidiaGpu = False}"
+# NVIDIA 6xx driver: the Vulkan descriptor heap leaks VRAM; skip it. We do NOT
+# also set no_upload_hvv: uploads keep living in host-visible VRAM, because
+# no_upload_hvv (system-RAM uploads) was the cause of the road-decal texture
+# corruption (a surface read while its system-RAM upload was mid-flight), at a
+# cost of ~0.5-1 fps and the ~11.5->5.9 GB shared-memory relief it gave up.
+export VKD3D_CONFIG="${VKD3D_CONFIG:-no_descriptor_heap}"
 # Pipelines whose creation crashes a driver's compiler can be left out by shader
 # hash, one per line in $WORK/skip-pipelines.txt (linux/tools/auto-skip.sh fills it).
 if [[ -z "${VICTORY_SKIP_PIPELINES:-}" && -f "$WORK/skip-pipelines.txt" ]]; then
@@ -38,10 +44,15 @@ if [[ -n "$VICTORY_LEAVE_OUT" ]]; then
 fi
 export VICTORY_SKIP_PIPELINES="${VICTORY_SKIP_PIPELINES:-}"
 # NVIDIA's on-disk shader cache: large and never trimmed, so pipelines built ahead
-# by `play.sh warm` are still there when the title asks for them.
+# by `play.sh warm` are still there when the title asks for them. One canonical
+# path so warm and the game (and every worker) read and write the same cache
+# (otherwise warm populates the driver default ~/.nv while the game looks
+# elsewhere, and the fast SASS path is never warm → recompile during play).
 export __GL_SHADER_DISK_CACHE=1
 export __GL_SHADER_DISK_CACHE_SIZE="${__GL_SHADER_DISK_CACHE_SIZE:-17179869184}"
 export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$WORK/victory-cache/nvidia}"
+mkdir -p "$__GL_SHADER_DISK_CACHE_PATH"
 
 winpath() { echo "Z:${1//\//\\}"; }
 export VICTORY_GAME_DIR="$(winpath "$DUMP")"
@@ -49,20 +60,30 @@ export VICTORY_CACHE_DIR="$(winpath "$WORK/victory-cache")"
 export VICTORY_DATA_DIR="$(winpath "$WORK/victory-data")"
 
 # Defaults from Play-VIctory.cmd (its NVIDIA-safe set); export one to override it.
+# CARD_AWAKE=0 (was 1): the keep-awake queue fires ~500 dummy submits/sec to hold the
+# card's clocks up; on a GPU-bound scene it saturates the GPU on top of the CPU cost.
+# Measured 2026-12-01 (house, 1440p, fully warm): 10.3 -> 12.5 fps, GPU 98% -> 82%.
 : "${VICTORY_AMBIENT_AIR:=1.5}" "${VICTORY_TEXTURE_NO_WAIT:=1}" "${VICTORY_RELAY:=2}"
 : "${VICTORY_WIDE_BACK:=1}" "${VICTORY_CARD_REHASH_RUNS:=1}" "${VICTORY_JOIN_COPIES:=1}"
 : "${VICTORY_INDIRECT_WINDOW:=1}" "${VICTORY_RELAY_COPY:=1}" "${VICTORY_CARD_STEPS:=2}"
-: "${VICTORY_INDIRECT_BATCH:=2}" "${VICTORY_MAP_THREADS:=1}" "${VICTORY_CARD_AWAKE:=1}"
+: "${VICTORY_INDIRECT_BATCH:=2}" "${VICTORY_MAP_THREADS:=1}" "${VICTORY_CARD_AWAKE:=0}"
 # The estimated ambient light at twice the estimate: at 1 shaded buildings, house interiors and
 # the shade under trees were nearly black (tested at the stilt house, 2026-11-29); 2 matches the
 # reference screenshots. The filter drops probe colours the title never wrote (magenta, neon green,
 # electric blue): red, blue and purple foliage is green with it. Neither is part of the shader cache key.
 : "${VICTORY_AMBIENT:=2}" "${VICTORY_AMBIENT_FILTER:=2}"
+# Keep screen-probe ray activation even with the BVH builder off: foliage no longer cycles colors,
+# and blinds and curtains stay their intended color. VICTORY_ACTIVATE_RAYS=0 restores the old skip.
+: "${VICTORY_ACTIVATE_RAYS:=1}"
 # Unmapped 64 KiB blocks remembered for 1 s instead of asking Wine each time (~11,000 questions a
 # frame, 95 % answered from memory): 4 ms a frame in six same-scene pairs (run holes-ab-28, 108.2 ->
 # 104.2 ms). A block committed with no word from the runtime is taken for a hole for up to a second.
 # VICTORY_HOLE_CACHE_MS=0 turns it off.
 : "${VICTORY_HOLE_CACHE_MS:=1000}"
+# Refresh shader-written buffers at the step that needs them instead of batching them earlier.
+# At the house in daylight the blinds stayed white and foliage flicker was much less noticeable.
+# VICTORY_REFRESH_AHEAD=1 restores the early batch for comparisons.
+: "${VICTORY_REFRESH_AHEAD:=0}"
 # An indirect mesh record whose second and third counts are 0 runs as (x, 1, 1): the title's terrain
 # tessellation writes its records as (n, 0, 0), which drew nothing and left black ground (the sand
 # around the player, with a hard edge). Found by eikkapine (victory-amd 803a301c), carried into
@@ -107,15 +128,15 @@ export VICTORY_DATA_DIR="$(winpath "$WORK/victory-data")"
 # A 1 MiB buffer-copy threshold cut CPU shader-write comparison from ~121 MB
 # to ~35 MB a frame and copy-back from ~33 ms to ~24 ms in test-card-min-06b.
 # MIN_KB=0 leaves the MiB value in charge (the Rust code ignores 0).
-: "${VICTORY_CARD_BUFFERS_MIN_MB:=1}" "${VICTORY_CARD_BUFFERS_MIN_KB:=0}" "${VICTORY_CARD_BUFFERS_MB:=1280}"
-: "${VICTORY_CARD_WINDOWS_MB:=1024}" "${VICTORY_WINDOWS_BAR_MB:=0}"
+: "${VICTORY_CARD_BUFFERS_MIN_MB:=1}" "${VICTORY_CARD_BUFFERS_MIN_KB:=64}" "${VICTORY_CARD_BUFFERS_MB:=1280}"
+: "${VICTORY_CARD_WINDOWS_MB:=0}" "${VICTORY_WINDOWS_BAR_MB:=0}"
 : "${VICTORY_CARD_RESERVE_BUDGETS:=0}" "${VICTORY_CARD_ROOM_FOR_BUFFERS:=1}"
-: "${VICTORY_CARD_ROOM_FOR_TARGETS_MB:=1536}" "${VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS:=2000}"
+: "${VICTORY_CARD_ROOM_FOR_TARGETS_MB:=768}" "${VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS:=2000}"
 : "${VICTORY_MEMORY_CARD_MB:=2048}" "${VICTORY_RIPE_BLOCKS:=4}"
 : "${VICTORY_TEXTURE_STAGE_MB:=96}"
 # Card accounting was on in every tuned 8 GB run. Keep the defaults identical
 # to those runs so texture eviction behaves the same way.
-: "${VICTORY_CARD_ACCOUNTING:=1}"
+: "${VICTORY_CARD_ACCOUNTING:=0}"
 # The runtime's automatic count was 13 here and left ~900 pipelines still being
 # made at the first world frame; 3 was used in the tuned runs and kept warmup short.
 : "${VICTORY_PIPELINE_WORKERS:=3}"
@@ -123,7 +144,11 @@ export VICTORY_DATA_DIR="$(winpath "$WORK/victory-data")"
 : "${VICTORY_WIDE_WORKERS:=6}"
 # The pipelines each run creates are recorded, for `play.sh warm`.
 : "${VICTORY_PIPELINE_BOOK:=1}"
-# 1080p output instead of the native 4K: leaves VRAM for textures on 12 GB cards.
+# 1080p output: 1440p was sharper but drove day-city VRAM to ~96% (7.7 GB peak,
+# right at the historical freeze line) — the VRAM fixes freed driver *local*
+# memory, not `fb`, so on 8 GB the larger render targets re-pin the card. 1080p
+# stays ~85% and holds headroom. Set VICTORY_OUTPUT=2560x1440 to trade safety for
+# sharpness (the other valid modes: 1280x720, 1664x936, 3840x2160).
 : "${VICTORY_OUTPUT:=1920x1080}"
 # The title's ray-traced light (structure builder and the programs that walk it).
 # Without it shadowed areas are black and the stand-in ambient washes out the rest.
@@ -184,6 +209,6 @@ TITLE="$VICTORY_GAME_DIR\\game_scarlett_master.exe"
 # with kernel.yama.ptrace_scope=1 perf profiles only what it starts itself.
 if [[ "${PERF:-0}" == 1 ]]; then
   exec perf record -e "${PERF_EVENT:-task-clock:u}" -F "${PERF_FREQ:-499}" -g --user-callchains \
-    -o "$WORK/perf-$(date +%H%M%S).data" -- wine "$EXE" run "$TITLE" --console "${CONSOLE:-series-s}" --execute "$@"
+    -o "$WORK/perf-$(date +%H%M%S).data" -- wine "$EXE" run "$TITLE" --console "${CONSOLE:-series-x}" --execute "$@"
 fi
-exec wine "$EXE" run "$TITLE" --console "${CONSOLE:-series-s}" --execute "$@"
+exec wine "$EXE" run "$TITLE" --console "${CONSOLE:-series-x}" --execute "$@"

@@ -255,6 +255,74 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
 }
 
 impl Own {
+    /// Inspect the bytes already packed for each copy or scatter dispatch,
+    /// not a second read of the shadow that originally supplied them.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn geometry_values(
+        &self,
+        dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+        submission: u64,
+        sent_as: u64,
+    ) {
+        use crate::geometry_probe::{backing, live, values::{Hex, intersect, ranges}};
+        for ((shadow, _), copy) in dirty.iter().zip(&self.copies) {
+            let id = shadow.id();
+            let ranges = ranges(id);
+            if ranges.is_empty() {
+                continue;
+            }
+            let base = shadow.span().0 as usize;
+            let log = |from: usize, data: &[u8]| {
+                tracing::info!(submission, sent_as, copy = id, from, data = %Hex(data), "geometry value staged");
+                if live::active() {
+                    for f in backing::live_focus(from, data.len()) {
+                        let a = f.from - from;
+                        tracing::info!(submission, sent_as, copy = id, from = f.from,
+                            section = f.section, generation = f.generation, offset = f.offset,
+                            data = %Hex(&data[a..a + f.bytes]), "geometry live staged");
+                    }
+                }
+            };
+            for &(offset, src, n) in &copy.runs {
+                let dest = base + offset;
+                for (a, b) in intersect(&ranges, dest, dest + n) {
+                    // SAFETY: take filled exactly these bytes and Own still holds them.
+                    let bytes = unsafe { std::slice::from_raw_parts((self.memory.data + src as usize + a - dest) as *const u8, b - a) };
+                    log(a, bytes);
+                }
+            }
+            // SAFETY: take initialized these aligned pairs, in offset order.
+            let pairs = unsafe {
+                std::slice::from_raw_parts((self.memory.data + copy.pairs.0 as usize) as *const [u32; 2], copy.pairs.1 as usize)
+            };
+            let mut data = Vec::new();
+            for (lo, hi) in ranges {
+                let i = pairs.partition_point(|&[offset, _]| base + offset as usize + 4 <= lo);
+                let mut from = 0;
+                for &[offset, word] in &pairs[i..] {
+                    let at = base + offset as usize;
+                    if at >= hi {
+                        break;
+                    }
+                    let a = at.max(lo);
+                    let b = (at + 4).min(hi);
+                    if !data.is_empty() && from + data.len() != a {
+                        log(from, &data);
+                        data.clear();
+                    }
+                    if data.is_empty() {
+                        from = a;
+                    }
+                    data.extend_from_slice(&word.to_le_bytes()[a - at..b - at]);
+                }
+                if !data.is_empty() {
+                    log(from, &data);
+                    data.clear();
+                }
+            }
+        }
+    }
+
     /// Records the sends into `list`; the copies that `looked` says are in
     /// `COPY_DEST`, the others in the common state. Those with a "before" are
     /// left readable by compute shaders.
