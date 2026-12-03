@@ -82,3 +82,6 @@ Thumbs.db
 
 # vkd3d-proton writes its pipeline cache in the working directory of test runs
 vkd3d-proton.cache*
+
+# vkd3d-proton writes its pipeline cache into the working folder; never commit it.
+vkd3d-proton.cache

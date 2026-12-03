@@ -1381,6 +1381,7 @@ mod tests {
     /// pipeline library and culls or passes fragments according to
     /// `OMSetDepthBounds` (including across a command-list cut).
     #[test]
+    #[ignore = "needs a GPU rig: depth bounds on the card, and a DXC compiler"]
     fn depth_bounds_pipeline_loads_and_filters_draws() {
         let Some(host) = host() else {
             return;
