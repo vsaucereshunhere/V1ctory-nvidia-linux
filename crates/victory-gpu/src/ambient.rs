@@ -177,6 +177,14 @@ fn air() -> f32 {
     })
 }
 
+/// `VICTORY_AMBIENT_GREY=1`: diagnostic. The indirect light the title's
+/// diffuse is given is its brightness only, with no colour; if the purple
+/// foliage goes, its colour is where the purple comes from.
+fn grey() -> bool {
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var("VICTORY_AMBIENT_GREY").is_ok_and(|v| v == "1"))
+}
+
 /// Strength and radius of the creases' shade.
 fn shade() -> [f32; 2] {
     static SET: OnceLock<[f32; 2]> = OnceLock::new();
@@ -443,6 +451,8 @@ void raise(uint3 at : SV_DispatchThreadID) {
     found = all + 1.2 * float3(dot(sr.xyz, n), dot(sg.xyz, n), dot(sb.xyz, n)) / sum;
     found = clamp(found, 0.2 * all, 2.5 * all);
     found = lerp(found, cells[CELLS].rgb, 0.2) * level * open;
+    // Diagnostic (`VICTORY_AMBIENT_GREY=1`): the light's brightness only.
+    if (unused > 0.5) found = dot(found, LUMA) * float3(1, 1, 1);
     float3 was = unpack(light[p]);
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
@@ -697,6 +707,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[8] = 0.04f32.to_bits();
     words[9] = 4.0f32.to_bits();
     words[10] = air().to_bits();
+    words[11] = if grey() { 1.0f32.to_bits() } else { 0 };
     let l = &list.list;
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states

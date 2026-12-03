@@ -2036,6 +2036,10 @@ static WC_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 /// doing so because another copy or window came to overlap them.
 static WC_SKIPPED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// The ranges [`WC_SKIPPED`] counted since the last frame-rate line: the
+/// same range is declared thousands of times a frame, and counted once.
+static WC_SKIP_SEEN: std::sync::LazyLock<Mutex<std::collections::HashSet<(u64, u64, u64)>>> = std::sync::LazyLock::new(Default::default);
+
 /// [`Shadow::skip`]: not asked yet.
 const SKIP_UNKNOWN: u8 = 0;
 /// [`Shadow::skip`]: its shader writes are declared as usual.
@@ -2241,9 +2245,10 @@ pub(crate) fn wc_line(frames: f64) {
     if wc_no_back() == WcNoBack::On {
         let skipped = WC_SKIPPED[0].swap(0, Ordering::Relaxed) as f64 / frames;
         let stops = WC_SKIPPED[1].swap(0, Ordering::Relaxed);
+        WC_SKIP_SEEN.lock().unwrap_or_else(|e| e.into_inner()).clear();
         tracing::info!(
-            "write-combined copies leave their shader writes on the card (VICTORY_WC_NO_BACK=1), per frame: {:.1} MB not declared \
-             or compared or copied back; {stops} copies stopped doing so since the last line (another copy came to overlap them)",
+            "write-combined copies leave their shader writes on the card (VICTORY_WC_NO_BACK=1), per frame: {:.1} MB in distinct \
+             declared ranges not declared or compared or copied back; {stops} copies stopped doing so since the last line (another copy came to overlap them)",
             mb(skipped),
         );
     }
@@ -3566,7 +3571,9 @@ impl Shadow {
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         if self.wc_skips() {
-            WC_SKIPPED[0].fetch_add(len, Ordering::Relaxed);
+            if WC_SKIP_SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert((self.id, address, len)) {
+                WC_SKIPPED[0].fetch_add(len, Ordering::Relaxed);
+            }
             return;
         }
         list.defer_gpu_write(self, address as usize, len as usize);
