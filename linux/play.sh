@@ -68,6 +68,10 @@ export VICTORY_DATA_DIR="$(winpath "$WORK/victory-data")"
 # around the player, with a hard edge). Found by eikkapine (victory-amd 803a301c), carried into
 # KLBF Lab as KLBF_MESH_ONE_DIM; fixed here 2026-11-29. VICTORY_MESH_ONE_DIM=0 turns it off.
 : "${VICTORY_MESH_ONE_DIM:=1}"
+# Pixel colour exports clamp NaN to 0 and Inf to +-65504 (coastingVI's guard, after Neptune's fix; on in
+# every measured run here, and the shader cache is warm for it). It is part of the translation: the
+# first launch after changing it rebuilds the pipelines. VICTORY_NAN_GUARD=0 turns it off.
+: "${VICTORY_NAN_GUARD:=1}"
 : "${VICTORY_SHOW_AFTER:=1}" "${VICTORY_TEXTURE_GUARD:=1}"
 : "${VICTORY_JOIN_PARTS:=0}" "${VICTORY_PORT_CONSTANTS:=1}"
 : "${VICTORY_PORT_CBV:=1}" "${VICTORY_UPLOAD_AHEAD:=0}" "${VICTORY_LEVELS_ON_DEMAND:=0}"
