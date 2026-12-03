@@ -78,6 +78,11 @@ pub(crate) fn fault(block: usize, rip: usize, stored: bool, waited_ns: u64) {
 /// faults, per frame.
 pub(crate) fn line(frames: f64) {
     let f = frames.max(1.0);
+    let holes = crate::watch::HOLES_COUNTS.each_ref().map(|c| c.swap(0, Relaxed) as f64 / f);
+    tracing::info!(
+        "  holes known (VICTORY_HOLE_CACHE_MS), per frame: {:.0} hits, {:.0} misses, {:.0} dropped by the runtime's changes",
+        holes[0], holes[1], holes[2]
+    );
     for (name, table) in [("region", &REGIONS), ("instruction", &SITES)] {
         let mut rows = table.take();
         let total: u64 = rows.iter().map(|r| r.1 + r.2).sum();
