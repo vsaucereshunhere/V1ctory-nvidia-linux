@@ -533,7 +533,7 @@ fn window_card_most() -> u64 {
 /// 1024 MiB above that, none when the budget is unknown or very small.
 fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
-        Some(mb) if mb >= 6 * 1024 && mb <= 12 * 1024 => 896,
+        Some(mb) if (6 * 1024..=12 * 1024).contains(&mb) => 896,
         Some(mb) if mb > 12 * 1024 => (mb * 9 / 100).min(1024),
         _ => 0,
     }
@@ -5924,7 +5924,7 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 #[cfg(any(windows, test))]
 fn default_memory_card_mb(local_vram_budget: Option<u64>) -> u64 {
     match local_vram_budget.map(|b| b >> 20) {
-        Some(mb) if mb >= 6 * 1024 && mb <= 12 * 1024 => 2048,
+        Some(mb) if (6 * 1024..=12 * 1024).contains(&mb) => 2048,
         _ => 4096,
     }
 }

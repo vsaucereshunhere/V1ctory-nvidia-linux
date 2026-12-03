@@ -283,7 +283,7 @@ pub(super) unsafe fn alias_fetch(
                     && s.focus.section == f.section && s.focus.generation == f.generation
                     && s.focus.offset < f.offset + f.bytes as u64 && f.offset < s.focus.offset + s.focus.bytes as u64
             };
-            let compare = plans.iter().flat_map(|(p, _)| &p.alias_compares).filter(same_backing).next_back();
+            let compare = plans.iter().flat_map(|(p, _)| &p.alias_compares).rfind(same_backing);
             let full_compare = shadow.card_hashed(piece) == (*lo, *hi);
             let expected = compare.and_then(|s| s.result).and_then(|i| differs.get(i)).copied().map(folded);
             let raw = &fetched[f.from - base - lo..f.from - base - lo + f.bytes];

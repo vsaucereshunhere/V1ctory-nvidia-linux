@@ -1638,7 +1638,7 @@ fn into_destination(
         let context = || {
             #[cfg(feature = "diagnostics")]
             {
-                return format!("{} attempt={attempt} first_page={:x?} pages={}", backing_request(request), pages.first(), pages.len());
+                format!("{} attempt={attempt} first_page={:x?} pages={}", backing_request(request), pages.first(), pages.len())
             }
             #[cfg(not(feature = "diagnostics"))]
             {
