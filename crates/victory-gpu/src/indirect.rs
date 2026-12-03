@@ -78,6 +78,8 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+groupshared uint yz_zero;
+groupshared uint yz_all;
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -98,6 +100,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+        yz_zero = 0;
+        yz_all = 0;
     }
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
@@ -137,6 +141,15 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
+        // Diagnostics (budget words 5 and 6): records asking for groups, and those of them
+        // whose second or third count is 0 (terrain tessellation writes `(n, 0, 0)`).
+        if (g.x > 0) {
+            uint w0;
+            InterlockedAdd(yz_all, 1, w0);
+            if (g.y == 0 || g.z == 0) {
+                InterlockedAdd(yz_zero, 1, w0);
+            }
+        }
         // The counts after the first mean nothing (`one_dim`).
         bool one = ONE_DIM && g.x > 0;
         g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
@@ -209,6 +222,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint was;
         InterlockedMax(budget[1], largest_asked, was);
         InterlockedAdd(budget[2], all_asked, was);
+        InterlockedAdd(budget[5], yz_zero, was);
+        InterlockedAdd(budget[6], yz_all, was);
     }
     if (!active) {
         return;

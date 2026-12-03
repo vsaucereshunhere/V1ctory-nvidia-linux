@@ -48,6 +48,8 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+groupshared uint yz_zero;
+groupshared uint yz_all;
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
@@ -67,6 +69,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+        yz_zero = 0;
+        yz_all = 0;
     }
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
@@ -100,6 +104,13 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
                 record[2] = 0;
             }
             asked = record[0];
+            if (record[0] > 0) {
+                uint w0;
+                InterlockedAdd(yz_all, 1, w0);
+                if (record[1] == 0 || record[2] == 0) {
+                    InterlockedAdd(yz_zero, 1, w0);
+                }
+            }
             // The counts after the first mean nothing (`super::one_dim`).
             bool one = ONE_DIM && record[0] > 0;
             record[1] = one ? 1u : min(record[1], 1u);
@@ -164,6 +175,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint was;
         InterlockedMax(budget[1], largest_asked, was);
         InterlockedAdd(budget[2], all_asked, was);
+        InterlockedAdd(budget[5], yz_zero, was);
+        InterlockedAdd(budget[6], yz_all, was);
     }
     if (!active) {
         return;

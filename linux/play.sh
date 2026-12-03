@@ -63,6 +63,11 @@ export VICTORY_DATA_DIR="$(winpath "$WORK/victory-data")"
 # 104.2 ms). A block committed with no word from the runtime is taken for a hole for up to a second.
 # VICTORY_HOLE_CACHE_MS=0 turns it off.
 : "${VICTORY_HOLE_CACHE_MS:=1000}"
+# An indirect mesh record whose second and third counts are 0 runs as (x, 1, 1): the title's terrain
+# tessellation writes its records as (n, 0, 0), which drew nothing and left black ground (the sand
+# around the player, with a hard edge). Found by eikkapine (victory-amd 803a301c), carried into
+# KLBF Lab as KLBF_MESH_ONE_DIM; fixed here 2026-11-29. VICTORY_MESH_ONE_DIM=0 turns it off.
+: "${VICTORY_MESH_ONE_DIM:=1}"
 : "${VICTORY_SHOW_AFTER:=1}" "${VICTORY_TEXTURE_GUARD:=1}"
 : "${VICTORY_JOIN_PARTS:=0}" "${VICTORY_PORT_CONSTANTS:=1}"
 : "${VICTORY_PORT_CBV:=1}" "${VICTORY_UPLOAD_AHEAD:=0}" "${VICTORY_LEVELS_ON_DEMAND:=0}"
