@@ -385,6 +385,31 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     }
 }
 
+/// How many of the 64 KiB pages of `[start, end)` the title shows at
+/// another address too that `allowed` (address, bytes) refuses, however
+/// many views show them (`crate::shadow::wc_line`: the CPU could read
+/// there what it does not read here).
+pub(crate) fn shown_outside(start: usize, end: usize, allowed: impl Fn(usize, usize) -> bool) -> usize {
+    let v = views();
+    if start >= end || v.pages_twice == 0 {
+        return 0;
+    }
+    let first = v.views.range(..=start).next_back().filter(|(base, view)| *base + view.0 > start).map(|(base, _)| *base);
+    let mut n = 0;
+    for (&base, &(bytes, section, offset)) in v.views.range(first.unwrap_or(start)..end) {
+        let from = start.max(base) & !(K64 - 1);
+        for page in (from..end.min(base + bytes)).step_by(K64) {
+            let Some(shown) = v.pages.get(&(section, offset + (page - base) as u64)) else {
+                continue;
+            };
+            if shown.iter().any(|&at| at != page && !allowed(at, K64)) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
 /// The 64 KiB pages of `[start, end)` that the title shows at other
 /// addresses too, in address order, each with those; not the ones it shows
 /// in very many views (`crate::watch::MANY_VIEWS`).

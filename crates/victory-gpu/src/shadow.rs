@@ -102,6 +102,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// Whether the copy qualifies for [`wc_no_back`] ([`Shadow::wc_qualifies`]):
+    /// 0 not asked yet, 1 no, 2 yes. Found once.
+    wc: AtomicU8,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1889,6 +1892,337 @@ pub(crate) fn back_line(frames: f64) {
     );
 }
 
+/// Title memory the title asked for write-combined (the console's 0x400
+/// protection bit), as `[start, end)`, in no order.
+static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+
+/// The title asked for `[at, at + len)` write-combined: memory its CPU
+/// writes for the GPU and does not read back (reads of it are uncached on
+/// the console; what the CPU reads goes in cacheable memory). Nothing
+/// changes for a range already noted.
+pub fn title_memory_write_combined(at: usize, len: usize) {
+    let (from, to) = (at as u64, at.saturating_add(len) as u64);
+    if from >= to {
+        return;
+    }
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    if all.iter().any(|&(a, b)| a <= from && to <= b) {
+        return;
+    }
+    all.push((from, to));
+    drop(all);
+    if wc_no_back() != WcNoBack::Off {
+        tracing::info!(at = format_args!("{at:#x}"), mb = len >> 20, "write-combined title memory noted (VICTORY_WC_NO_BACK)");
+    }
+}
+
+/// The title committed `[at, at + len)` with a protection that is not
+/// write-combined: a region noted write-combined that holds any of it is
+/// not one any more (its CPU may read there).
+pub fn title_memory_not_write_combined(at: usize, len: usize) {
+    let (from, to) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    let before = all.len();
+    all.retain(|&(a, b)| b <= from || a >= to.max(from + 1));
+    if all.len() != before && wc_no_back() != WcNoBack::Off {
+        tracing::info!(
+            at = format_args!("{at:#x}"),
+            len,
+            "write-combined title memory committed again without write-combining: forgotten (VICTORY_WC_NO_BACK)"
+        );
+    }
+}
+
+/// The title let go of `[at, at + len)` (`len` 0: of the allocation at
+/// `at`): the write-combined regions that hold any of it are forgotten.
+pub(crate) fn write_combined_freed(at: usize, len: usize) {
+    let (from, to) = (at as u64, at.saturating_add(len.max(1)) as u64);
+    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
+    all.retain(|&(a, b)| b <= from || a >= to);
+}
+
+/// Whether all of `[start, start + len)` lies in one write-combined region.
+fn is_write_combined(start: u64, len: u64) -> bool {
+    let Some(end) = start.checked_add(len) else {
+        return false;
+    };
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    all.iter().any(|&(a, b)| a <= start && end <= b)
+}
+
+/// The write-combined regions noted: how many, and their bytes.
+fn write_combined_total() -> (usize, u64) {
+    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
+    (all.len(), all.iter().map(|&(a, b)| b - a).sum())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WcNoBack {
+    Off,
+    /// Nothing changes; what would be left on the card is counted and
+    /// said with the frame rate.
+    Count,
+}
+
+/// What shaders write into copies, in the card's memory, of write-combined
+/// title memory need not come back to title memory if the title's CPU does
+/// not read it there (`VICTORY_WC_NO_BACK`): the compare passes, fetches
+/// and merges of those copies would go. `count` (the only value so far)
+/// changes nothing and counts what would go, and what could make it
+/// unsafe; unset or anything else: off.
+///
+/// What it would risk (to be measured with `count` first):
+/// - The title's CPU reading such memory after shaders wrote it would read
+///   older bytes. Small results it reads back (exposure) made cutscenes
+///   near black in another port without [`wc_no_back_min`].
+/// - A page the title writes goes up whole and takes back shader writes
+///   made in it since.
+/// - Another copy of the same bytes (a title buffer inside or around this
+///   one with a copy of its own, a window over it, a view of the same
+///   physical pages elsewhere) refreshes from title memory and would not
+///   see what shaders wrote: counted as hazards by [`wc_line`].
+pub(crate) fn wc_no_back() -> WcNoBack {
+    static MODE: std::sync::OnceLock<WcNoBack> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_wc_no_back(std::env::var("VICTORY_WC_NO_BACK").ok().as_deref()))
+}
+
+fn parse_wc_no_back(value: Option<&str>) -> WcNoBack {
+    match value.map(str::trim) {
+        Some("count") => WcNoBack::Count,
+        _ => WcNoBack::Off,
+    }
+}
+
+/// The smallest copy [`wc_no_back`] takes, in bytes
+/// (`VICTORY_WC_NO_BACK_MIN_KB`, default 1024 KiB): small buffers are where
+/// readbacks the CPU looks at live, and the big ones hold the bytes.
+fn wc_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| parse_wc_min(std::env::var("VICTORY_WC_NO_BACK_MIN_KB").ok().as_deref()))
+}
+
+fn parse_wc_min(value: Option<&str>) -> u64 {
+    value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) * 1024
+}
+
+/// Whether a copy with these traits is one [`wc_no_back`] takes: in the
+/// card's memory (the compare, fetch and merge to save are those), a title
+/// buffer's (not a window outside buffers), a copy (not title memory in
+/// place), at least `min` bytes, all in one write-combined region.
+fn wc_qualifies(carded: bool, window: bool, in_place: bool, len: u64, min: u64, write_combined: bool) -> bool {
+    carded && !window && !in_place && len >= min && write_combined
+}
+
+/// Since the last frame-rate line, with [`wc_no_back`] on: ranges declared
+/// written in copies in the card's memory (once per submission), and their
+/// bytes; the same of those that qualify; bytes put back into title memory
+/// from copies in the card's memory, and from those that qualify; pieces
+/// merged, all and of those that qualify.
+static WC_STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+impl Shadow {
+    /// Whether this copy qualifies for [`wc_no_back`]; found once.
+    fn wc_qualifies(&self) -> bool {
+        match self.wc.load(Ordering::Relaxed) {
+            1 => false,
+            2 => true,
+            _ => {
+                let yes = wc_qualifies(
+                    self.card.is_some(),
+                    self.window,
+                    self.place.is_some(),
+                    self.len,
+                    wc_no_back_min(),
+                    is_write_combined(self.start, self.len),
+                );
+                self.wc.store(if yes { 2 } else { 1 }, Ordering::Relaxed);
+                if yes {
+                    tracing::info!(
+                        start = format_args!("{:#x}", self.start),
+                        mb = self.len >> 20,
+                        "a copy in the card's memory of write-combined title memory (VICTORY_WC_NO_BACK=count: nothing changes)"
+                    );
+                }
+                yes
+            }
+        }
+    }
+
+    /// [`wc_no_back`]: a range of `len` bytes of this copy in the card's
+    /// memory was declared written by a submission.
+    fn wc_declared(&self, len: usize) {
+        if wc_no_back() == WcNoBack::Off {
+            return;
+        }
+        WC_STATS[0].fetch_add(1, Ordering::Relaxed);
+        WC_STATS[1].fetch_add(len as u64, Ordering::Relaxed);
+        if self.wc_qualifies() {
+            WC_STATS[2].fetch_add(1, Ordering::Relaxed);
+            WC_STATS[3].fetch_add(len as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// [`wc_no_back`]: `pieces` pieces of this copy in the card's memory
+    /// were merged, and `written` bytes of them went into title memory.
+    fn wc_merged(&self, pieces: u64, written: u64) {
+        if wc_no_back() == WcNoBack::Off || self.card.is_none() {
+            return;
+        }
+        WC_STATS[4].fetch_add(written, Ordering::Relaxed);
+        WC_STATS[6].fetch_add(pieces, Ordering::Relaxed);
+        if self.wc_qualifies() {
+            WC_STATS[5].fetch_add(written, Ordering::Relaxed);
+            WC_STATS[7].fetch_add(pieces, Ordering::Relaxed);
+        }
+    }
+
+    /// [`wc_line`]: other copies of this copy's bytes, which refresh from
+    /// title memory: title buffers with copies inside or around it, and
+    /// windows over it.
+    fn wc_other_copies(self: &Arc<Self>) -> (usize, usize) {
+        let (start, end) = (self.start, self.start + self.len);
+        let buffers = {
+            let map = buffers_read();
+            let inside = map.range((start, 0)..(end, 0)).filter(|(_, e)| e.shadow.as_ref().is_some_and(|s| !Arc::ptr_eq(s, self))).count();
+            let around = map
+                .range(..(start, 0))
+                .rev()
+                .take(64)
+                .filter(|(_, e)| e.end > start && e.shadow.is_some())
+                .count();
+            inside + around
+        };
+        let windows = LOOSE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .keys()
+            .filter(|&&(at, len)| at < end && at + len > start)
+            .count();
+        (buffers, windows)
+    }
+}
+
+/// For the frame-rate line, with [`wc_no_back`] on: what leaving shader
+/// writes in write-combined copies on the card would save, and what could
+/// make it unsafe now.
+pub(crate) fn wc_line(frames: f64) {
+    if wc_no_back() == WcNoBack::Off {
+        return;
+    }
+    let s: Vec<f64> = WC_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let (regions, region_bytes) = write_combined_total();
+    let (mut copies, mut copy_bytes, mut buffers, mut windows, mut aliased) = (0usize, 0u64, 0usize, 0usize, 0usize);
+    for copy in carded_copies() {
+        if copy.wc.load(Ordering::Relaxed) != 2 {
+            continue;
+        }
+        copies += 1;
+        copy_bytes += copy.len;
+        let (b, w) = copy.wc_other_copies();
+        buffers += b;
+        windows += w;
+        aliased += crate::inplace::shown_outside(copy.start as usize, (copy.start + copy.len) as usize, |at, n| {
+            is_write_combined(at as u64, n as u64)
+        });
+    }
+    let mb = |v: f64| v / (1 << 20) as f64;
+    tracing::info!(
+        "write-combined copies on the card (VICTORY_WC_NO_BACK=count, min {} KiB; nothing changes), per frame: {:.0} of {:.0} \
+         declared ranges, {:.1} of {:.1} MB, are in qualifying copies; {:.0} of {:.0} merged pieces and {:.2} of {:.2} MB put back \
+         into title memory came from them. {copies} qualifying copies ({} MB) in {regions} write-combined regions ({} MB); hazards: \
+         {buffers} other title buffer copies and {windows} windows over their bytes, {aliased} of their 64 KiB pages shown \
+         outside write-combined memory too",
+        wc_no_back_min() >> 10,
+        s[2],
+        s[0],
+        mb(s[3]),
+        mb(s[1]),
+        s[7],
+        s[6],
+        mb(s[5]),
+        mb(s[4]),
+        copy_bytes >> 20,
+        region_bytes >> 20,
+    );
+}
+
+#[cfg(test)]
+mod write_combined_tests {
+    use super::{
+        WcNoBack, is_write_combined, parse_wc_min, parse_wc_no_back, title_memory_not_write_combined,
+        title_memory_write_combined, wc_qualifies, write_combined_freed,
+    };
+
+    // Each test its own addresses: the table is one for the process.
+
+    #[test]
+    fn a_range_is_write_combined_only_inside_one_region() {
+        let base = 0x7100_0000_0000usize;
+        title_memory_write_combined(base, 0x100_0000);
+        title_memory_write_combined(base + 0x100_0000, 0x10_0000);
+        assert!(is_write_combined(base as u64, 0x1000));
+        assert!(is_write_combined(base as u64 + 0xff_f000, 0x1000));
+        // Across two regions that touch: not one region.
+        assert!(!is_write_combined(base as u64 + 0xff_f000, 0x2000));
+        assert!(!is_write_combined(base as u64 - 0x1000, 0x2000));
+        assert!(!is_write_combined(u64::MAX - 4, 16));
+        // Noted again inside: nothing changes.
+        title_memory_write_combined(base + 0x1000, 0x1000);
+        assert!(is_write_combined(base as u64, 0x100_0000));
+    }
+
+    #[test]
+    fn freeing_any_part_forgets_the_region() {
+        let base = 0x7200_0000_0000usize;
+        title_memory_write_combined(base, 0x100_0000);
+        write_combined_freed(base + 0x10_0000, 0x1000);
+        assert!(!is_write_combined(base as u64, 0x1000));
+
+        let other = 0x7201_0000_0000usize;
+        title_memory_write_combined(other, 0x10_0000);
+        write_combined_freed(other, 0);
+        assert!(!is_write_combined(other as u64, 0x1000));
+
+        let kept = 0x7202_0000_0000usize;
+        title_memory_write_combined(kept, 0x10_0000);
+        write_combined_freed(kept + 0x10_0000, 0x1000);
+        write_combined_freed(kept - 0x1000, 0x1000);
+        assert!(is_write_combined(kept as u64, 0x10_0000));
+    }
+
+    #[test]
+    fn a_commit_without_write_combining_forgets_the_region() {
+        let base = 0x7300_0000_0000usize;
+        title_memory_write_combined(base, 0x100_0000);
+        title_memory_not_write_combined(base + 0x100_0000, 0x1000);
+        assert!(is_write_combined(base as u64, 0x1000));
+        title_memory_not_write_combined(base + 0x8000, 0x1000);
+        assert!(!is_write_combined(base as u64, 0x1000));
+    }
+
+    #[test]
+    fn only_big_card_copies_of_buffers_qualify() {
+        let min = 1 << 20;
+        assert!(wc_qualifies(true, false, false, min, min, true));
+        assert!(!wc_qualifies(false, false, false, min, min, true), "in the PC's memory");
+        assert!(!wc_qualifies(true, true, false, min, min, true), "a window");
+        assert!(!wc_qualifies(true, false, true, min, min, true), "in place");
+        assert!(!wc_qualifies(true, false, false, min - 1, min, true), "small");
+        assert!(!wc_qualifies(true, false, false, min, min, false), "not write-combined");
+    }
+
+    #[test]
+    fn the_switches_parse() {
+        assert_eq!(parse_wc_no_back(None), WcNoBack::Off);
+        assert_eq!(parse_wc_no_back(Some("count")), WcNoBack::Count);
+        assert_eq!(parse_wc_no_back(Some(" count ")), WcNoBack::Count);
+        assert_eq!(parse_wc_no_back(Some("1")), WcNoBack::Off);
+        assert_eq!(parse_wc_min(None), 1 << 20);
+        assert_eq!(parse_wc_min(Some("64")), 64 << 10);
+        assert_eq!(parse_wc_min(Some("x")), 1 << 20);
+    }
+}
+
 #[cfg(test)]
 mod wide_tests {
     use super::{Job, PIECE, WIDE_JOB, copy_jobs, find_pieces, wide};
@@ -3092,6 +3426,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            wc: AtomicU8::new(0),
         }
     }
 
@@ -3152,6 +3487,7 @@ impl Shadow {
         // the card (`Host::card_before` reads the declared ranges from the
         // lists).
         if self.card.is_some() {
+            self.wc_declared(len);
             pending.push(range);
             return;
         }
@@ -4412,6 +4748,7 @@ impl Shadow {
         if self.card.is_none() || at + gpu.len() > self.len as usize {
             return 0;
         }
+        self.wc_merged(1, 0);
         // SAFETY: inside the mapping (checked above); only the submitting
         // thread writes it.
         let old = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
@@ -4440,6 +4777,7 @@ impl Shadow {
             }
             if differs != 0 {
                 written = put_changed(start + at, &was, title);
+                self.wc_merged(0, written as u64);
             }
         } else {
             // Title memory is not mapped there: the copy keeps what the
@@ -4477,6 +4815,7 @@ impl Shadow {
         if at + gpu.len() > self.len as usize {
             return 0;
         }
+        self.wc_merged(1, 0);
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
         // SAFETY: inside the mapping (checked above). The offsets are in a
         // range declared and not done with, which no refresh writes; what
@@ -4510,7 +4849,9 @@ impl Shadow {
         if !mapped || !changed {
             return 0;
         }
-        put_changed(start + at, &was, title)
+        let written = put_changed(start + at, &was, title);
+        self.wc_merged(0, written as u64);
+        written
     }
 }
 
@@ -4612,6 +4953,7 @@ impl Shadow {
             }
             put += merged;
         }
+        self.wc_merged(pieces.len() as u64, put);
         put
     }
 
