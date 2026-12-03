@@ -67,6 +67,25 @@ const GRAPHICS: u64 = 3;
 const ADDRESS_32BIT: u64 = 4;
 /// The host's write watching (not in windows-sys' memory module).
 const MEM_WRITE_WATCH: u32 = 0x20_0000;
+/// CPU protections a title can write. `PAGE_WRITECOPY` (0x8),
+/// `PAGE_EXECUTE_READWRITE` (0x40) and `PAGE_EXECUTE_WRITECOPY` (0x80) are
+/// not in windows-sys' Memory import here; their values are stable.
+const CPU_WRITABLE: u32 = PAGE_READWRITE | 0x8 | 0x40 | 0x80;
+
+/// GDKX: a write watch is only useful for reservations both processors reach
+/// and the CPU can write. CPU-only, no-access, read-only and GPU-only memory
+/// has no title writes for the GPU side to notice, and watching it only adds
+/// page-table and `GetWriteWatch` work.
+fn needs_write_watch(flags: u64, protect: u32) -> bool {
+    flags & GRAPHICS == GRAPHICS && protect & CPU_WRITABLE != 0
+}
+
+/// Reservation bases -> (size, XMem flags), so `XMemVirtualQuery` reports what
+/// the title actually asked for instead of claiming every reservation is
+/// graphics memory. Only XMem reservations are tracked; other allocations
+/// keep the old answer.
+static RESERVATIONS: LazyLock<RwLock<BTreeMap<usize, (usize, u64)>>> =
+    LazyLock::new(|| RwLock::new(BTreeMap::new()));
 
 /// The addresses XMem `flags` allow, first and last: the low 4 GiB for
 /// 32-bit memory; else from 4 GiB (kept for 32-bit requests, which the
@@ -132,8 +151,9 @@ pub extern "system" fn XMemVirtualAlloc(
         kind |= MEM_RESERVE;
         // The GPU side copies only the pages the title wrote since its last
         // copy (`victory_gpu`, decision 0007); placeholders cannot be
-        // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        // watched (their physical-page views are copied whole). GDKX says
+        // CPU-only and unwritable memory needs no watch at all.
+        if kind & MEM_RESERVE_PLACEHOLDER == 0 && needs_write_watch(flags, protect) {
             kind |= MEM_WRITE_WATCH;
         }
     }
@@ -154,6 +174,12 @@ pub extern "system" fn XMemVirtualAlloc(
             constrained.into(),
         )
     };
+    if !at.is_null() && kind & MEM_RESERVE != 0 {
+        RESERVATIONS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(at as usize, (size, flags));
+    }
     if at.is_null() {
         let error = std::io::Error::last_os_error();
         if kind & MEM_COMMIT != 0 {
@@ -239,11 +265,16 @@ pub extern "system" fn XMemVirtualQuery(
             return 0;
         }
         let info = &mut *out;
-        info.flags = if info.host.State == MEM_COMMIT {
-            GRAPHICS
-        } else {
-            0
+        let flags = {
+            let reservations = RESERVATIONS.read().unwrap_or_else(|e| e.into_inner());
+            reservations
+                .range(..=address as usize)
+                .next_back()
+                .filter(|(base, (len, _))| (address as usize) < (**base + *len))
+                .map(|(_, (_, flags))| *flags)
+                .unwrap_or(GRAPHICS)
         };
+        info.flags = if info.host.State == MEM_COMMIT { flags } else { 0 };
         info.tag_code = 0;
         info.tag = [0; 4];
     }
@@ -1978,6 +2009,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+        RESERVATIONS
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(address as usize));
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
@@ -2009,6 +2044,16 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_watch_only_for_writable_graphics_memory() {
+        assert!(needs_write_watch(0x23, PAGE_READWRITE));
+        assert!(needs_write_watch(0x3, 0x40)); // execute-readwrite
+        assert!(!needs_write_watch(0x21, PAGE_READWRITE)); // CPU-only
+        assert!(!needs_write_watch(0x3, PAGE_NOACCESS));
+        assert!(!needs_write_watch(0x3, 0x2)); // read-only
+        assert!(!needs_write_watch(0x0, PAGE_READWRITE));
+    }
 
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.

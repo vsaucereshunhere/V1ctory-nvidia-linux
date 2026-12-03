@@ -486,7 +486,7 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
-/// memory (`VICTORY_CARD_WINDOWS_MB`; 0, the default, none).
+/// memory (`VICTORY_CARD_WINDOWS_MB`; unset: [`default_window_card_mb`]).
 ///
 /// Windows are two thirds of the PC memory the card shares (run 104: 861
 /// windows, 3,552 MB of 5,400), and every draw that takes vertices, indices
@@ -506,8 +506,27 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
 fn window_card_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let asked = std::env::var("VICTORY_CARD_WINDOWS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
+        let mb = asked.unwrap_or_else(|| {
+            default_window_card_mb(
+                crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget),
+            )
+        });
+        tracing::info!(window_card_mb = mb, asked = asked.is_some(), "card room for windows");
+        mb << 20
     })
+}
+
+/// Default of [`window_card_most`], in MiB: 896 on 6-12 GiB budgets (8 GB
+/// cards need their windows on the card; 640 MiB left moving vertices and
+/// indices over the bus and stretched car meshes), 9 % of the budget up to
+/// 1024 MiB above that, none when the budget is unknown or very small.
+fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
+    match local_vram_budget.map(|b| b >> 20) {
+        Some(mb) if mb >= 6 * 1024 && mb <= 12 * 1024 => 896,
+        Some(mb) if mb > 12 * 1024 => (mb * 9 / 100).min(1024),
+        _ => 0,
+    }
 }
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
@@ -5271,6 +5290,17 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
         .any(|(key, entry)| entry.end > address && entry.end - key.0 <= most)
 }
 
+/// Default ceiling in MiB for [`by_address`]'s card copies: 2 GiB on
+/// 6-12 GiB budgets, 4 GiB above that. Explicit `VICTORY_MEMORY_CARD_MB`
+/// overrides it.
+#[cfg(any(windows, test))]
+fn default_memory_card_mb(local_vram_budget: Option<u64>) -> u64 {
+    match local_vram_budget.map(|b| b >> 20) {
+        Some(mb) if mb >= 6 * 1024 && mb <= 12 * 1024 => 2048,
+        _ => 4096,
+    }
+}
+
 /// A copy of the memory `[start, start + len)` (an arena of
 /// [`crate::memory`]'s, its directory, title memory around a small buffer)
 /// for the programs that find memory by address, on the card: the structures
@@ -5284,14 +5314,19 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if !cards() || !host.card_ready() {
         return None;
     }
-    // At most so much on the card's own memory (4 GiB unless
-    // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
-    // that the side shaders see is in the PC's memory.
+    // At most so much on the card's own memory (2 GiB on 8-12 GB cards,
+    // 4 GiB above that, unless `VICTORY_MEMORY_CARD_MB` says otherwise),
+    // and while it has room; past that the side shaders see is in the PC's
+    // memory. Fewer card copies here made foliage's indirect light rainbow.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+        mb.unwrap_or_else(|| {
+            default_memory_card_mb(
+                crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget),
+            )
+        }) << 20
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
@@ -5520,8 +5555,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of,
+        WINDOW, cover, default_card_limits_mb, default_memory_card_mb, default_window_card_mb,
+        grid, holder, longest_tail, resolve_card_limits, tail_of, window_of,
     };
 
     #[test]
@@ -5552,6 +5587,25 @@ mod window_tests {
         assert_eq!(resolve_card_limits(Some(12 * GIB), Some(0), Some(1024)), (MIB, 1024 * MIB));
         assert_eq!(resolve_card_limits(None, Some(u64::MAX), Some(u64::MAX)), (u64::MAX, u64::MAX));
         assert_eq!(resolve_card_limits(None, None, None), (16 * MIB, 512 * MIB));
+    }
+
+    /// The 8 GB profile keeps windows and by-address structures on the card:
+    /// too little of either brought back vertex explosions and rainbow light.
+    #[test]
+    fn low_vram_defaults_keep_windows_and_by_address_on_the_card() {
+        const GIB: u64 = 1 << 30;
+        assert_eq!(default_window_card_mb(None), 0);
+        assert_eq!(default_window_card_mb(Some(4 * GIB)), 0);
+        assert_eq!(default_window_card_mb(Some(8 * GIB)), 896);
+        assert_eq!(default_window_card_mb(Some(11 * GIB)), 896);
+        assert_eq!(default_window_card_mb(Some(12 * GIB)), 896);
+        assert_eq!(default_window_card_mb(Some(16 * GIB)), 1024);
+        assert_eq!(default_window_card_mb(Some(24 * GIB)), 1024);
+
+        assert_eq!(default_memory_card_mb(Some(8 * GIB)), 2048);
+        assert_eq!(default_memory_card_mb(Some(12 * GIB)), 2048);
+        assert_eq!(default_memory_card_mb(Some(16 * GIB)), 4096);
+        assert_eq!(default_memory_card_mb(None), 4096);
     }
 
     /// An ask that may take any window takes the longest that holds all of

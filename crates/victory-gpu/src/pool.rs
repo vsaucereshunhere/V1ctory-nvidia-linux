@@ -30,8 +30,14 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 const BLOCK: u64 = 64 << 20;
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
-/// The same while the card has room ([`room`]): 4 GiB of them.
+/// The same while the card has room ([`room`]): 4 GiB of them on cards
+/// above 12 GiB. Below that only a few blocks are kept, so an 8 GB card
+/// does not hold gigabytes of empty 64 MiB blocks below 85 % of its budget.
 const SPARE_KEPT: usize = 64;
+/// Empty blocks kept on 8-12 GiB budgets: 12 × 64 MiB = 768 MiB.
+const SPARE_KEPT_MID: usize = 12;
+/// Empty blocks kept on 8 GiB or smaller budgets: 8 × 64 MiB = 512 MiB.
+const SPARE_KEPT_LOW: usize = 8;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
@@ -63,9 +69,22 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     }
 }
 
+/// How many empty blocks to keep on a card with `budget` bytes: the old
+/// 4 GiB hoard only on big cards; 8-12 blocks on 8-12 GiB budgets.
+fn spare_kept(budget: u64) -> usize {
+    let mb = budget >> 20;
+    if mb <= 8 * 1024 {
+        SPARE_KEPT_LOW
+    } else if mb <= 12 * 1024 {
+        SPARE_KEPT_MID
+    } else {
+        SPARE_KEPT
+    }
+}
+
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
     match memory {
-        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => SPARE_KEPT,
+        Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => spare_kept(budget),
         _ => SPARE,
     }
 }
@@ -84,8 +103,18 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Default number of texture blocks made ahead: 4 on cards of 12 GiB or
+/// less (256 MiB instead of 768 MiB held ripe), 12 above that. Explicit
+/// `VICTORY_RIPE_BLOCKS` always wins.
+fn default_ripe_blocks(local_vram_budget: Option<u64>) -> usize {
+    match local_vram_budget.map(|b| b >> 20) {
+        Some(mb) if mb <= 12 * 1024 => 4,
+        _ => 12,
+    }
+}
+
 /// How many blocks of textures are made ahead, so that one has been there
-/// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`, 12;
+/// for a while when its first piece is taken (`VICTORY_RIPE_BLOCKS`;
 /// 0: none, and new blocks are used at once, as before).
 ///
 /// A page fault of lists already on the card, in a texture made the same
@@ -98,7 +127,12 @@ pub(crate) fn on() -> bool {
 /// no such lists: pieces are cut from those first.
 fn ahead() -> usize {
     static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    *AHEAD.get_or_init(|| {
+        let asked = std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok());
+        asked.unwrap_or_else(|| {
+            default_ripe_blocks(crate::host::host().and_then(|h| h.video_memory()).map(|[budget, ..]| budget))
+        })
+    })
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -599,10 +633,27 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 84, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 85, 0, 0]), true), SPARE);
-        assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
+        const MIB: u64 = 1 << 20;
+        // Large cards keep the old 4 GiB of empty blocks.
+        let big = 20 * 1024 * MIB;
+        assert_eq!(spares(Some([big, big * 84 / 100, 0, 0]), true), SPARE_KEPT);
+        // 8 GB and 12 GB cards keep only a few 64 MiB blocks.
+        let eight = 8 * 1024 * MIB;
+        assert_eq!(spares(Some([eight, eight * 84 / 100, 0, 0]), true), SPARE_KEPT_LOW);
+        let ten = 10 * 1024 * MIB;
+        assert_eq!(spares(Some([ten, ten * 84 / 100, 0, 0]), true), SPARE_KEPT_MID);
+        assert_eq!(spares(Some([big, big * 85 / 100, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([big, big * 10 / 100, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
+    }
+
+    #[test]
+    fn ripe_blocks_scale_with_the_budget() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(default_ripe_blocks(Some(8 * 1024 * MIB)), 4);
+        assert_eq!(default_ripe_blocks(Some(11 * 1024 * MIB)), 4);
+        assert_eq!(default_ripe_blocks(Some(20 * 1024 * MIB)), 12);
+        assert_eq!(default_ripe_blocks(None), 12);
     }
 
     #[test]

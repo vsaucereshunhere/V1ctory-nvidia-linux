@@ -55,8 +55,8 @@ export VICTORY_DATA_DIR="$(winpath "$WORK/victory-data")"
 : "${VICTORY_INDIRECT_BATCH:=2}" "${VICTORY_MAP_THREADS:=1}" "${VICTORY_CARD_AWAKE:=1}"
 : "${VICTORY_SHOW_AFTER:=1}" "${VICTORY_AMBIENT:=1}" "${VICTORY_TEXTURE_GUARD:=1}"
 : "${VICTORY_JOIN_PARTS:=0}" "${VICTORY_PORT_CONSTANTS:=1}"
-: "${VICTORY_PORT_CBV:=1}" "${VICTORY_UPLOAD_AHEAD:=1}" "${VICTORY_LEVELS_ON_DEMAND:=0}"
-: "${VICTORY_CARD_BUFFERS_MIN_KB:=64}" "${VICTORY_LOG:=warn}"
+: "${VICTORY_PORT_CBV:=1}" "${VICTORY_UPLOAD_AHEAD:=0}" "${VICTORY_LEVELS_ON_DEMAND:=0}"
+: "${VICTORY_LOG:=warn}"
 # Tiled textures with levels on demand read zeros where a level has no memory under
 # vkd3d-proton on NVIDIA: rooms, walls, clothes and heads drew black. Off: they show,
 # at no frame cost.
@@ -80,9 +80,26 @@ export VICTORY_DATA_DIR="$(winpath "$WORK/victory-data")"
 # Textures are guarded (a write faults once and is noted) instead of hashed whole at every
 # check: ~10 ms less preparing a frame (run 106: textures 138 -> 15 MB, 8 -> 2 ms). The diner
 # confetti comes and goes with it on or off (run 110 had it off), so it is not the guard's.
-# Vice-Tay's memory profile for 10-14 GB NVIDIA cards: more title buffers and windows in
-# the card's memory (110-120 -> 58 ms a frame steady; copy-back 38 -> 15 ms).
-: "${VICTORY_CARD_BUFFERS_MB:=1536}" "${VICTORY_CARD_WINDOWS_MB:=1024}"
+# 8 GB-safe memory profile. Keep hot buffers and windows on the card: the
+# tested 1280/1024 split was stable and faster than the old 1536/1024 default.
+# Windows at 640 MiB stretched moving car meshes; VICTORY_MEMORY_CARD_MB=1536
+# gave rainbow foliage. The unused target reserve and the ripe texture-block
+# reserve are now trimmed in Rust; these are the matching runtime defaults.
+# A 1 MiB buffer-copy threshold cut CPU shader-write comparison from ~121 MB
+# to ~35 MB a frame and copy-back from ~33 ms to ~24 ms in test-card-min-06b.
+# MIN_KB=0 leaves the MiB value in charge (the Rust code ignores 0).
+: "${VICTORY_CARD_BUFFERS_MIN_MB:=1}" "${VICTORY_CARD_BUFFERS_MIN_KB:=0}" "${VICTORY_CARD_BUFFERS_MB:=1280}"
+: "${VICTORY_CARD_WINDOWS_MB:=1024}" "${VICTORY_WINDOWS_BAR_MB:=0}"
+: "${VICTORY_CARD_RESERVE_BUDGETS:=0}" "${VICTORY_CARD_ROOM_FOR_BUFFERS:=1}"
+: "${VICTORY_CARD_ROOM_FOR_TARGETS_MB:=1536}" "${VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS:=2000}"
+: "${VICTORY_MEMORY_CARD_MB:=2048}" "${VICTORY_RIPE_BLOCKS:=4}"
+: "${VICTORY_TEXTURE_STAGE_MB:=96}"
+# Card accounting was on in every tuned 8 GB run. Keep the defaults identical
+# to those runs so texture eviction behaves the same way.
+: "${VICTORY_CARD_ACCOUNTING:=1}"
+# The runtime's automatic count was 13 here and left ~900 pipelines still being
+# made at the first world frame; 3 was used in the tuned runs and kept warmup short.
+: "${VICTORY_PIPELINE_WORKERS:=3}"
 # Six helper threads for refreshes and copies (the CPU rule gives 3 on 12 threads).
 : "${VICTORY_WIDE_WORKERS:=6}"
 # The pipelines each run creates are recorded, for `play.sh warm`.
