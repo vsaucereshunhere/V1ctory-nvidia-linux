@@ -3296,7 +3296,21 @@ pub(crate) static HOLES_COUNTS: [std::sync::atomic::AtomicU64; 3] = [const { std
 
 fn hole_cache_ms() -> u64 {
     static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *MS.get_or_init(|| std::env::var("VICTORY_HOLE_CACHE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    let set = *MS.get_or_init(|| std::env::var("VICTORY_HOLE_CACHE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    // Diagnostics: `VICTORY_AB=<s>,VICTORY_HOLE_CACHE` switches the cache on
+    // (for `VICTORY_HOLE_CACHE_MS`, 1,000 if unset) and off every so many
+    // seconds, so one run measures both in the same scene.
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_HOLE_CACHE") {
+        return if !on {
+            0
+        } else if set == 0 {
+            1000
+        } else {
+            set
+        };
+    }
+    set
 }
 
 /// The runtime changed title memory `[at, at + len)`: what [`HOLES_KNOWN`]
