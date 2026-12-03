@@ -137,7 +137,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             g = uint3(0, 0, 0);
         }
         asked = g.x;
-        g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        // The counts after the first mean nothing (`one_dim`).
+        bool one = ONE_DIM && g.x > 0;
+        g = uint3(min(g.x, 65535u), one ? 1u : min(g.y, 1u), one ? 1u : min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -305,12 +307,28 @@ fn rest() -> u32 {
     u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
 }
 
+/// `VICTORY_MESH_ONE_DIM=1` (off by default here; `KLBF_MESH_ONE_DIM=1` too): whether an indirect
+/// mesh record is its first count alone, run as `(x, 1, 1)` whatever its other two counts hold. The
+/// title's terrain tessellation stores its records as `(n, 0, 0)`: multiplied out they draw
+/// nothing and the ground is shaded black. A direct mesh dispatch has always run so. Found by
+/// eikkapine (victory-amd 803a301c, GPL-3.0), carried into KLBF Lab (PastiiJay/klbf-lab,
+/// `KLBF_MESH_ONE_DIM`, 26.11.16); rewritten here.
+fn one_dim() -> u32 {
+    let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    u32::from(on("VICTORY_MESH_ONE_DIM") || on("KLBF_MESH_ONE_DIM"))
+}
+
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
 /// replaced).
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let batched = source == batch::SOURCE;
     let root = root_signature(device, batched)?;
-    let source = &format!("#define WIDEST {}u\n#define REST {}\n{source}", widest(amd(device)), rest());
+    let source = &format!(
+        "#define WIDEST {}u\n#define REST {}\n#define ONE_DIM {}\n{source}",
+        widest(amd(device)),
+        rest(),
+        one_dim()
+    );
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
