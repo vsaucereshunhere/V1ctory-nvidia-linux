@@ -1182,6 +1182,16 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_NAN_GUARD=1` (off by default; a cache key switch): a pixel
+/// shader's float colour exports clamp NaN to 0 and ±Inf to ±65504, so a bad
+/// pixel cannot turn a glossy surface black or leave a speck of it in the
+/// frame. Ported from coastingVI (`VICTORY_NAN_GUARD`, Neptune's fix); written
+/// here from its behaviour.
+pub fn nan_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_GUARD").is_some_and(|v| v == "1"))
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -12820,8 +12830,10 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            let pixel = self.s.pixel;
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
+            let target = !mesh && pixel && el.kind == 16 && el.comp == 9;
             let (suffix, x) = match el.comp {
                 9 if half.is_some() => (".f32", self.as_float(x)),
                 9 => {
@@ -12832,6 +12844,25 @@ impl<'a> Lower<'a> {
                     (".f32", f)
                 }
                 _ => (".i32", x),
+            };
+            let x = if target && nan_guard_on() {
+                let c = self.cur;
+                let bits = self.as_int(x);
+                let mag = self.s.m.i32(0x7FFF_FFFF);
+                let abs = self.s.m.bin(c, Bin::And, bits, mag);
+                let inf_bits = self.s.m.i32(0x7F80_0000);
+                let nan = self.s.m.cmp(c, pred::IUGT, abs, inf_bits);
+                let inf = self.s.m.cmp(c, pred::EQ, abs, inf_bits);
+                let sign_bit = self.s.m.i32(0x8000_0000);
+                let sign = self.s.m.bin(c, Bin::And, bits, sign_bit);
+                let big = self.s.m.i32(65504f32.to_bits());
+                let big = self.s.m.bin(c, Bin::Or, sign, big);
+                let zero = self.s.m.i32(0);
+                let r = self.s.m.select(c, inf, big, bits);
+                let r = self.s.m.select(c, nan, zero, r);
+                self.as_float(r)
+            } else {
+                x
             };
             let mut args = vec![
                 self.s.m.i32(id as u32),
