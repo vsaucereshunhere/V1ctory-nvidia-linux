@@ -60,6 +60,8 @@ Measured one at a time against the run before (frame times are steady gameplay u
 | Small fills the title wrote itself go on without draining every flight (`VICTORY_FILL_TITLE=1`) | upstream switch, turned on | waits for the card ~65 ms → ~0 a frame |
 | Memory profile for 10–14 GB NVIDIA cards: more title buffers in VRAM (`VICTORY_CARD_BUFFERS_MB=1536`, `VICTORY_CARD_WINDOWS_MB=1024`) | [Vice-Tay](https://github.com/TaynanGT/Vice-Tay) #339 | **110–120 → 58 ms**; copy-back 38 → 15 ms |
 | Structure builder off with the frame-estimated ambient light (`VICTORY_BVH_BUILDER=0`, `VICTORY_AMBIENT=1`) | upstream switches | 58 → 51–55 ms, and lit interiors |
+| The estimated ambient light at 2 (`VICTORY_AMBIENT=2`): shaded buildings, house interiors and the shade under trees were nearly black at 1 | this fork, tested against reference screenshots | picture; no measurable frame cost |
+| Probe colours the title never wrote are dropped (`VICTORY_AMBIENT_FILTER=2`) | coastingVI's `is_garbage_probe`, via dfmbrollins' victory-linux-nvidia | red, blue and purple foliage is green again |
 | Six helper threads for refreshes and copies (`VICTORY_WIDE_WORKERS=6`) | this fork | ~1–2 ms |
 | Ray walks end at the root while the builder is off (`VICTORY_BVH_MISS=1`) | VIctory-NVIDIA 24a479d32, via [Victory-United](https://github.com/Fayberr/Victory-United) | card time not spent walking empty structures |
 | A wineserver that keeps a process's views in a tree (`linux/wine/`) | this fork | server CPU 40 % → 3–11 % (the title maps ~1,000 views a second) |

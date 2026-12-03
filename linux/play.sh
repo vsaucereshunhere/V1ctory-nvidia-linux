@@ -53,7 +53,12 @@ export VICTORY_DATA_DIR="$(winpath "$WORK/victory-data")"
 : "${VICTORY_WIDE_BACK:=1}" "${VICTORY_CARD_REHASH_RUNS:=1}" "${VICTORY_JOIN_COPIES:=1}"
 : "${VICTORY_INDIRECT_WINDOW:=1}" "${VICTORY_RELAY_COPY:=1}" "${VICTORY_CARD_STEPS:=2}"
 : "${VICTORY_INDIRECT_BATCH:=2}" "${VICTORY_MAP_THREADS:=1}" "${VICTORY_CARD_AWAKE:=1}"
-: "${VICTORY_SHOW_AFTER:=1}" "${VICTORY_AMBIENT:=1}" "${VICTORY_TEXTURE_GUARD:=1}"
+# The estimated ambient light at twice the estimate: at 1 shaded buildings, house interiors and
+# the shade under trees were nearly black (tested at the stilt house, 2026-11-29); 2 matches the
+# reference screenshots. The filter drops probe colours the title never wrote (magenta, neon green,
+# electric blue): red, blue and purple foliage is green with it. Neither is part of the shader cache key.
+: "${VICTORY_AMBIENT:=2}" "${VICTORY_AMBIENT_FILTER:=2}"
+: "${VICTORY_SHOW_AFTER:=1}" "${VICTORY_TEXTURE_GUARD:=1}"
 : "${VICTORY_JOIN_PARTS:=0}" "${VICTORY_PORT_CONSTANTS:=1}"
 : "${VICTORY_PORT_CBV:=1}" "${VICTORY_UPLOAD_AHEAD:=0}" "${VICTORY_LEVELS_ON_DEMAND:=0}"
 : "${VICTORY_LOG:=warn}"
