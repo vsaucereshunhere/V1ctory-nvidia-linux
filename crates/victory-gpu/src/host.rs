@@ -7720,37 +7720,17 @@ impl HostList {
     /// lists of a submission, through many ranges). Copies and fills that
     /// `taken` names (by their place) are left out: they are done on the
     /// card ([`card_steps`]).
-    #[cfg_attr(feature = "diagnostics", allow(unused_assignments))]
     fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: impl Fn(usize) -> bool) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
         // frame between 20,000 refreshes: summed here and added once.
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
-        // Diagnostics: nanoseconds of the steps by kind ([`LIST_STEPS`]).
-        #[cfg(feature = "diagnostics")]
-        let (mut ls, mut lap) = ([0u64; 12], std::time::Instant::now());
-        #[cfg(feature = "diagnostics")]
-        macro_rules! lap {
-            ($i:expr) => {{
-                ls[$i] += lap.elapsed().as_nanos() as u64;
-                lap = std::time::Instant::now();
-            }};
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        macro_rules! lap {
-            ($i:expr) => {};
-        }
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                ls[11] += 1;
-                lap = std::time::Instant::now();
             }
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
@@ -7761,7 +7741,6 @@ impl HostList {
                     }
                     batch.fill();
                     batch.title_written();
-                    lap!(1);
                     crate::port::copied(dst, src, len);
                     // Renderer port #7: into a heap's records, the rounds
                     // asked earlier did not see it.
@@ -7769,7 +7748,6 @@ impl HostList {
                         crate::port_journal::prep_wrote();
                     }
                     copy_mapped(dst as *mut u8, src as *const u8, len, true);
-                    lap!(2);
                     // With the submission's one asking: the journal learns it.
                     crate::watch::wrote(dst, len);
                     // What the card holds there may be another value although
@@ -7777,7 +7755,6 @@ impl HostList {
                     if send::own() {
                         crate::shadow::send_copied(dst, len);
                     }
-                    lap!(3);
                     (started, len)
                 }
                 &Step::Fill(dst, src, len, _) => {
@@ -7789,12 +7766,10 @@ impl HostList {
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
-                        lap!(4);
                         continue;
                     }
                     let started = std::time::Instant::now();
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
-                    lap!(4);
                     (started, len)
                 }
                 Step::Placed(p) => {
@@ -7810,7 +7785,6 @@ impl HostList {
                     if let Some(bytes) = p.prepare(free) {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
-                    lap!(5);
                     (started, p.len)
                 }
                 Step::Refresh(shadow, address, len) => {
@@ -7820,7 +7794,6 @@ impl HostList {
                         refreshed += *len as u64;
                     }
                     batch.add(shadow, *address, *len);
-                    lap!(9);
                     continue;
                 }
                 Step::Run(work) | Step::Host(work, _) => {
@@ -7844,7 +7817,6 @@ impl HostList {
                         add(C::Runs, 1);
                         add(C::RunUs, started.elapsed().as_micros() as u64);
                     }
-                    lap!(6);
                     continue;
                 }
                 Step::GpuWrite(shadow, address, len) => {
@@ -7862,7 +7834,6 @@ impl HostList {
                         add(C::GpuWrites, 1);
                         add(C::SnapshotUs, snapshot.elapsed().as_micros() as u64);
                     }
-                    lap!(7);
                     continue;
                 }
                 Step::Texture(staging) => {
@@ -7872,7 +7843,6 @@ impl HostList {
                             batch.refresh_textures();
                         }
                     }
-                    lap!(8);
                     continue;
                 }
                 Step::TextureReady(staging) => {
@@ -7882,7 +7852,6 @@ impl HostList {
                     if batch.texture_due(staging) {
                         staging.refresh();
                     }
-                    lap!(8);
                     continue;
                 }
                 Step::Plane((_, len), fill) => {
@@ -7890,7 +7859,6 @@ impl HostList {
                     fill();
                     PREPARING[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
                     PREPARING[3].fetch_add(*len as u64, Ordering::Relaxed);
-                    lap!(8);
                     continue;
                 }
             };
@@ -7906,21 +7874,9 @@ impl HostList {
             add(C::Refreshes, refreshes);
             add(C::RefreshBytes, refreshed);
             SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
-            for (total, ns) in LIST_STEPS.iter().zip(ls) {
-                total.fetch_add(ns, Ordering::Relaxed);
-            }
         }
     }
 }
-
-/// Since the last frame-rate line, nanoseconds of the submitting thread in
-/// [`HostList::run_deferred`], by kind of step: 1 the flush before a title
-/// copy, 2 its copy, 3 its journal note, 4 fills, 5 placed copies, 6 steps
-/// of ours, 7 shader-written ranges, 8 textures, 9 refreshes noted; 11 the
-/// steps counted (and the time between them is in none).
-#[cfg(feature = "diagnostics")]
-static LIST_STEPS: [std::sync::atomic::AtomicU64; 12] = [const { std::sync::atomic::AtomicU64::new(0) }; 12];
-
 
 /// The numbers of [`HostList::epoch`].
 fn next_epoch() -> u64 {
@@ -9581,25 +9537,6 @@ impl Meter {
                     if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
                     if mode & 4 != 0 { "told as well" } else { "counted only" },
                     if mode & 2 != 0 { "made due again" } else { "left as they were" }
-                );
-            }
-            #[cfg(feature = "diagnostics")]
-            {
-                let l: Vec<f64> = LIST_STEPS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
-                tracing::info!(
-                    "the lists' steps per frame, submitting thread: {:.0} steps; title copies: {:.2} ms flush before, {:.2} ms copy, \
-                     {:.2} ms journal note; fills {:.2}, placed copies {:.2}, steps of ours {:.2}, shader-written ranges {:.2}, \
-                     textures {:.2}, refreshes noted {:.2} ms",
-                    l[11] * 1e6,
-                    l[1],
-                    l[2],
-                    l[3],
-                    l[4],
-                    l[5],
-                    l[6],
-                    l[7],
-                    l[8],
-                    l[9]
                 );
             }
             #[cfg(feature = "diagnostics")]
