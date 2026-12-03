@@ -105,6 +105,9 @@ pub(crate) struct Shadow {
     /// Whether the copy qualifies for [`wc_no_back`] ([`Shadow::wc_qualifies`]):
     /// 0 not asked yet, 1 no, 2 yes. Found once.
     wc: AtomicU8,
+    /// Bytes declared written since the last [`wc_line`], with [`wc_no_back`]
+    /// on and the copy qualifying.
+    wc_bytes: AtomicU64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2059,6 +2062,7 @@ impl Shadow {
         if self.wc_qualifies() {
             WC_STATS[2].fetch_add(1, Ordering::Relaxed);
             WC_STATS[3].fetch_add(len as u64, Ordering::Relaxed);
+            self.wc_bytes.fetch_add(len as u64, Ordering::Relaxed);
         }
     }
 
@@ -2112,26 +2116,34 @@ pub(crate) fn wc_line(frames: f64) {
     let s: Vec<f64> = WC_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     let (regions, region_bytes) = write_combined_total();
     let (mut copies, mut copy_bytes, mut buffers, mut windows, mut aliased) = (0usize, 0u64, 0usize, 0usize, 0usize);
+    let (mut clean_bytes, mut clean_copies) = (0u64, 0usize);
     for copy in carded_copies() {
+        let declared = copy.wc_bytes.swap(0, Ordering::Relaxed);
         if copy.wc.load(Ordering::Relaxed) != 2 {
             continue;
         }
         copies += 1;
         copy_bytes += copy.len;
         let (b, w) = copy.wc_other_copies();
-        buffers += b;
-        windows += w;
-        aliased += crate::inplace::shown_outside(copy.start as usize, (copy.start + copy.len) as usize, |at, n| {
+        let a = crate::inplace::shown_outside(copy.start as usize, (copy.start + copy.len) as usize, |at, n| {
             is_write_combined(at as u64, n as u64)
         });
+        buffers += b;
+        windows += w;
+        aliased += a;
+        if b + w + a == 0 {
+            clean_bytes += declared;
+            clean_copies += 1;
+        }
     }
+    let clean_per_frame = clean_bytes as f64 / frames;
     let mb = |v: f64| v / (1 << 20) as f64;
     tracing::info!(
         "write-combined copies on the card (VICTORY_WC_NO_BACK=count, min {} KiB; nothing changes), per frame: {:.0} of {:.0} \
          declared ranges, {:.1} of {:.1} MB, are in qualifying copies; {:.0} of {:.0} merged pieces and {:.2} of {:.2} MB put back \
          into title memory came from them. {copies} qualifying copies ({} MB) in {regions} write-combined regions ({} MB); hazards: \
          {buffers} other title buffer copies and {windows} windows over their bytes, {aliased} of their 64 KiB pages shown \
-         outside write-combined memory too",
+         outside write-combined memory too; with none of those, {clean_copies} copies, {:.1} MB a frame of the declared writes",
         wc_no_back_min() >> 10,
         s[2],
         s[0],
@@ -2143,6 +2155,7 @@ pub(crate) fn wc_line(frames: f64) {
         mb(s[4]),
         copy_bytes >> 20,
         region_bytes >> 20,
+        mb(clean_per_frame),
     );
 }
 
@@ -3427,6 +3440,7 @@ impl Shadow {
             mapped: false,
             place: None,
             wc: AtomicU8::new(0),
+            wc_bytes: AtomicU64::new(0),
         }
     }
 
