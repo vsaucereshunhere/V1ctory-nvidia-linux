@@ -175,6 +175,6 @@ TITLE="$VICTORY_GAME_DIR\\game_scarlett_master.exe"
 # with kernel.yama.ptrace_scope=1 perf profiles only what it starts itself.
 if [[ "${PERF:-0}" == 1 ]]; then
   exec perf record -e "${PERF_EVENT:-task-clock:u}" -F "${PERF_FREQ:-499}" -g --user-callchains \
-    -o "$WORK/perf-$(date +%H%M%S).data" -- wine "$EXE" run "$TITLE" --console "${CONSOLE:-series-x}" --execute "$@"
+    -o "$WORK/perf-$(date +%H%M%S).data" -- wine "$EXE" run "$TITLE" --console "${CONSOLE:-series-s}" --execute "$@"
 fi
-exec wine "$EXE" run "$TITLE" --console "${CONSOLE:-series-x}" --execute "$@"
+exec wine "$EXE" run "$TITLE" --console "${CONSOLE:-series-s}" --execute "$@"
